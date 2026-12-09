@@ -1,7 +1,7 @@
 #include <QFontDatabase>
 #include <QQmlContext>
 #include <QQmlEngine>
-#include <QQmlPropertyMap>
+#include "TestPropertyMap.h"
 #include <QtQuickTest/quicktest.h>
 
 class ConsoleControlsTestSetup final : public QObject
@@ -43,9 +43,9 @@ public slots:
     }
 
 private:
-    QQmlPropertyMap m_shell;
-    QQmlPropertyMap m_app;
-    QQmlPropertyMap m_input;
+    TestPropertyMap m_shell;
+    TestPropertyMap m_app;
+    TestPropertyMap m_input;
 };
 
 QUICK_TEST_MAIN_WITH_SETUP(consolecontrols, ConsoleControlsTestSetup)

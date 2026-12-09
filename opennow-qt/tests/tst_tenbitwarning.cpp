@@ -1,7 +1,7 @@
 #include <QFontDatabase>
 #include <QQmlContext>
 #include <QQmlEngine>
-#include <QQmlPropertyMap>
+#include "TestPropertyMap.h"
 #include <QtQuickTest/quicktest.h>
 
 class TenBitWarningTestSetup final : public QObject
@@ -36,8 +36,8 @@ public slots:
     }
 
 private:
-    QQmlPropertyMap m_shell;
-    QQmlPropertyMap m_controller;
+    TestPropertyMap m_shell;
+    TestPropertyMap m_controller;
 };
 
 QUICK_TEST_MAIN_WITH_SETUP(tenbitwarning, TenBitWarningTestSetup)

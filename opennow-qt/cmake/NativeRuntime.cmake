@@ -281,6 +281,11 @@ endif()
 file(GLOB_RECURSE OPENNOW_STREAMER_RUST_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/*.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/*/Cargo.toml")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    file(GLOB_RECURSE OPENNOW_STREAMER_LINUX_VENDOR_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/vendor/cros-codecs-extended/*.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/vendor/cros-codecs-extended/Cargo.toml")
+endif()
 add_custom_command(
     OUTPUT ${OPENNOW_STREAMER_FFI_ARTIFACTS}
     COMMAND "${CMAKE_COMMAND}" -E env --unset=MAKEFLAGS --unset=MFLAGS
@@ -300,6 +305,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/crates/opennow-streamer-ffi/include/opennow_streamer_ffi.h"
         ${OPENNOW_STREAMER_RUST_SOURCES}
+        ${OPENNOW_STREAMER_LINUX_VENDOR_SOURCES}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer"
     COMMENT "Building the embedded OpenNOW streamer library"
     COMMAND_EXPAND_LISTS
@@ -369,6 +375,7 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.lock"
         "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer/Cargo.toml"
         ${OPENNOW_STREAMER_RUST_SOURCES}
+        ${OPENNOW_STREAMER_LINUX_VENDOR_SOURCES}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../native/opennow-streamer"
     COMMENT "Building the standalone OpenNOW streamer executable"
     COMMAND_EXPAND_LISTS

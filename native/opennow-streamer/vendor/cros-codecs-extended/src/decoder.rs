@@ -169,7 +169,7 @@ impl<T> ReadyFramesQueue<T> {
 
     /// Returns a file descriptor that signals `POLLIN` whenever an event is available on this
     /// queue.
-    pub fn poll_fd(&self) -> BorrowedFd {
+    pub fn poll_fd(&self) -> BorrowedFd<'_> {
         self.poll_fd.as_fd()
     }
 }

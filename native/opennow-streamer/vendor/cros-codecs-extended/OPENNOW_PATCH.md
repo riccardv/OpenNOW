@@ -7,9 +7,9 @@ Its source revision is `ca09c57e3c909f4c9a7b5bbd4879452a45053050` in
 <https://github.com/chojs23/cros-codecs-extended>.
 
 The copied `Cargo.toml`, `LICENSE`, `README.md`, `rustfmt.toml`, `examples/`, and
-`src/` match the release, except for `src/codec/h264/dpb.rs` and
-`src/decoder/stateless/h264.rs`. Cargo registry bookkeeping and unrelated build
-metadata are not vendored. OpenNOW adds this note and a build-artifact ignore file.
+`src/` match the release except for the local changes described below. Cargo registry
+bookkeeping and unrelated build metadata are not vendored. OpenNOW adds this note
+and a build-artifact ignore file.
 
 ## Local changes
 
@@ -39,6 +39,12 @@ Three safety changes accompany the upstream logic:
 The existing one-picture lookahead for identifying slice boundaries is unchanged.
 No OpenNOW VA-API submission, Annex-B parsing, surface ownership, or device code
 is changed.
+
+## Explicit lifetimes
+
+Borrowed return types used by the Linux VA-API build use `'_` for lifetimes
+inferred from `self`, avoiding `mismatched_lifetime_syntaxes` warnings without
+changing their lifetime semantics.
 
 ## Verification
 

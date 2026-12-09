@@ -6,7 +6,7 @@
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
-#include <QQmlPropertyMap>
+#include "TestPropertyMap.h"
 #include <QStyleHints>
 #include <QTemporaryDir>
 #include <QScopeGuard>
@@ -213,8 +213,8 @@ private slots:
 
     void resolvedQmlTheme()
     {
-        QQmlPropertyMap shell;
-        QQmlPropertyMap controller;
+        TestPropertyMap shell;
+        TestPropertyMap controller;
         shell.insert("settings", QVariantMap{{"appTheme", "dark"}});
         shell.insert("previewThemePack", QString{});
         controller.insert("reducedMotion", true);

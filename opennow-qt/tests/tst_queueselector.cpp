@@ -7,7 +7,7 @@
 #include <QGuiApplication>
 #include <QQmlContext>
 #include <QQmlEngine>
-#include <QQmlPropertyMap>
+#include "TestPropertyMap.h"
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QWheelEvent>
@@ -83,8 +83,8 @@ private:
     QUrl m_openedUrl;
     QPointingDevice m_trackpad{QStringLiteral("Test trackpad"), 99, QInputDevice::DeviceType::TouchPad,
                               QPointingDevice::PointerType::Finger, QInputDevice::Capability::Position, 2, 0};
-    QQmlPropertyMap m_shell;
-    QQmlPropertyMap m_controller;
+    TestPropertyMap m_shell;
+    TestPropertyMap m_controller;
 };
 
 QUICK_TEST_MAIN_WITH_SETUP(queueselector, QueueSelectorTestSetup)

@@ -4,7 +4,7 @@
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
-#include <QQmlPropertyMap>
+#include "TestPropertyMap.h"
 #include <QtQuickTest/quicktest.h>
 #include <utility>
 
@@ -71,7 +71,7 @@ public slots:
 
 private:
     AppController m_app;
-    QQmlPropertyMap m_controller;
+    TestPropertyMap m_controller;
 };
 
 QUICK_TEST_MAIN_WITH_SETUP(consoleactions, ConsoleActionTestSetup)

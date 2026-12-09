@@ -307,7 +307,7 @@ where
         self.backend.stream_info()
     }
 
-    fn poll_fd(&self) -> BorrowedFd {
+    fn poll_fd(&self) -> BorrowedFd<'_> {
         self.epoll_fd.0.as_fd()
     }
 }

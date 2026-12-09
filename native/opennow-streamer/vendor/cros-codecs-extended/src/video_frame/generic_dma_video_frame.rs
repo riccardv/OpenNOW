@@ -383,7 +383,7 @@ impl GenericDmaVideoFrame {
         self.layout.planes.iter().map(|x| x.offset).collect()
     }
 
-    fn map_helper(&self, is_writable: bool) -> Result<DmaMapping, String> {
+    fn map_helper(&self, is_writable: bool) -> Result<DmaMapping<'_>, String> {
         let lens = self.get_plane_size();
         let pitches = self.get_plane_pitch();
         let offsets = self.get_plane_offset();

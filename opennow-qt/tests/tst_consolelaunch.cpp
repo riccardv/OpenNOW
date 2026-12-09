@@ -1,6 +1,6 @@
 #include <QQmlEngine>
 #include <QQmlContext>
-#include <QQmlPropertyMap>
+#include "TestPropertyMap.h"
 #include <QtQuickTest/quicktest.h>
 
 class ConsoleLaunchTestSetup final : public QObject
@@ -24,7 +24,7 @@ public slots:
     }
 
 private:
-    QQmlPropertyMap m_theme;
+    TestPropertyMap m_theme;
 };
 
 QUICK_TEST_MAIN_WITH_SETUP(consolelaunch, ConsoleLaunchTestSetup)

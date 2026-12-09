@@ -677,7 +677,7 @@ where
         hdr: &SliceHeader,
         ref_pic_list_type: RefPicList,
         ref_pic_list_indices: &[usize],
-    ) -> anyhow::Result<DpbPicRefList<H>> {
+    ) -> anyhow::Result<DpbPicRefList<'_, H>> {
         let (ref_pic_list_modification_flag_lx, num_ref_idx_lx_active_minus1, rplm) =
             match ref_pic_list_type {
                 RefPicList::RefPicList0 => (
@@ -744,7 +744,7 @@ where
         cur_pic: &PictureData,
         hdr: &SliceHeader,
         ref_pic_lists: &ReferencePicLists,
-    ) -> anyhow::Result<RefPicLists<H>> {
+    ) -> anyhow::Result<RefPicLists<'_, H>> {
         let ref_pic_list0 = match hdr.slice_type {
             SliceType::P | SliceType::Sp => self.modify_ref_pic_list(
                 cur_pic,
@@ -1342,7 +1342,7 @@ where
         self.backend.stream_info()
     }
 
-    fn poll_fd(&self) -> BorrowedFd {
+    fn poll_fd(&self) -> BorrowedFd<'_> {
         self.epoll_fd.0.as_fd()
     }
 }

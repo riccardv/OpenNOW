@@ -357,7 +357,7 @@ pub trait StatelessVideoDecoder {
 
     /// Returns a file descriptor that signals `POLLIN` whenever an event is pending on this
     /// decoder.
-    fn poll_fd(&self) -> BorrowedFd;
+    fn poll_fd(&self) -> BorrowedFd<'_>;
 
     /// Transforms the decoder into a [`StatelessVideoDecoder`] trait object.
     ///
@@ -410,7 +410,7 @@ where
         })
     }
 
-    fn poll_fd(&self) -> BorrowedFd {
+    fn poll_fd(&self) -> BorrowedFd<'_> {
         self.0.poll_fd()
     }
 }
