@@ -689,10 +689,36 @@ impl StreamerService {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" ");
+                let reason = if context["settings"]["enableHdr"] == true
+                    && resolved["enableHdr"] != true
+                {
+                    if resolved["nativeHdrSupported"] != true {
+                        "the stream window does not currently report an active HDR output"
+                    } else {
+                        "the selected decoder/backend does not advertise HDR support for this profile"
+                    }
+                } else if accepted_color.is_some_and(|color| resolved["colorQuality"] != color) {
+                    return Err(StreamerError {
+                        code: "streamer_color_unavailable",
+                        message: format!(
+                            "The accepted {accepted} stream profile cannot be decoded: the selected backend resolves to {}. Start a new session.",
+                            resolved["colorQuality"]
+                                .as_str()
+                                .unwrap_or("an unknown color profile")
+                        ),
+                    });
+                } else if profile["codec"]
+                    .as_str()
+                    .is_some_and(|accepted| normalize_codec_name(accepted) != Some(codec))
+                {
+                    "the selected decoder/backend does not support the accepted codec"
+                } else {
+                    "the accepted profile does not match the locally available stream configuration"
+                };
                 return Err(StreamerError {
                     code: "streamer_color_unavailable",
                     message: format!(
-                        "This device cannot decode the accepted {accepted} stream profile. Start a new session."
+                        "The accepted {accepted} stream profile cannot be decoded because {reason}. Start a new session."
                     ),
                 });
             }
@@ -3137,7 +3163,21 @@ mod tests {
         assert_eq!(prepared["context"]["settings"]["colorQuality"], "10bit_420");
         assert_eq!(prepared["context"]["settings"]["nativeHdrSupported"], true);
         params["runtimeCapabilities"]["nativeHdrSupported"] = json!(false);
-        assert!(service.prepare_embedded(&params, &settings).is_err());
+        let error = service.prepare_embedded(&params, &settings).unwrap_err();
+        assert!(
+            error.message.contains("report an active HDR output"),
+            "{}",
+            error.message
+        );
+        params["runtimeCapabilities"]["nativeHdrSupported"] = json!(true);
+        params["runtimeCapabilities"]["videoBackends"][0]["codecs"][0]["hdrSupported"] =
+            json!(false);
+        let error = service.prepare_embedded(&params, &settings).unwrap_err();
+        assert!(
+            error.message.contains("does not advertise HDR support"),
+            "{}",
+            error.message
+        );
         params["runtimeCapabilities"] = Value::Null;
         assert!(service.prepare_embedded(&params, &settings).is_err());
         params["session"]["negotiatedStreamProfile"]["enableHdr"] = json!(false);

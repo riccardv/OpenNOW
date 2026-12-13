@@ -389,16 +389,36 @@ public:
         }
         if (m_reportedColorFormat != recorded.texture_format
                 || m_reportedColorSpace != recorded.color_space
-                || m_reportedOutputBits != m_textures.outputBits()) {
+                || m_reportedOutputBits != m_textures.outputBits()
+                || m_reportedOutputMode != output.mode
+                || m_reportedHdrOutput != output.supported) {
             m_reportedColorFormat = recorded.texture_format;
             m_reportedColorSpace = recorded.color_space;
             m_reportedOutputBits = m_textures.outputBits();
+            m_reportedOutputMode = output.mode;
+            m_reportedHdrOutput = output.supported;
+            const char *sourceColorSpace =
+                recorded.color_space == OPENNOW_STREAMER_COLOR_SPACE_PQ2020 ? "PQ2020"
+                : recorded.color_space == OPENNOW_STREAMER_COLOR_SPACE_HLG2020 ? "HLG2020"
+                                                                              : "SDR709";
+            const auto textureBits =
+                recorded.texture_format == OPENNOW_STREAMER_TEXTURE_FORMAT_RGBA16F ? 16u
+                : recorded.texture_format == OPENNOW_STREAMER_TEXTURE_FORMAT_RGB10A2 ? 10u : 8u;
             qInfo("Video composition: sourceColorSpace=%s textureBits=%u outputBits=%d dither=%s",
-                  recorded.color_space == OPENNOW_STREAMER_COLOR_SPACE_PQ2020 ? "PQ2020"
-                    : recorded.color_space == OPENNOW_STREAMER_COLOR_SPACE_HLG2020 ? "HLG2020" : "SDR709",
-                  recorded.texture_format == OPENNOW_STREAMER_TEXTURE_FORMAT_RGBA16F ? 16u
-                    : recorded.texture_format == OPENNOW_STREAMER_TEXTURE_FORMAT_RGB10A2 ? 10u : 8u,
+                  sourceColorSpace, textureBits,
                   m_reportedOutputBits, m_reportedOutputBits == 8 ? "ordered-8x8" : "none");
+            if (m_runtime) {
+                m_runtime->logRenderDiagnostic(
+                    QStringLiteral("video-composition source=%1 texture-bits=%2 output-bits=%3 "
+                                   "output-mode=%4 hdr-output=%5 size=%6x%7")
+                        .arg(QString::fromLatin1(sourceColorSpace))
+                        .arg(textureBits)
+                        .arg(m_reportedOutputBits)
+                        .arg(output.mode)
+                        .arg(output.supported ? 1 : 0)
+                        .arg(recorded.width)
+                        .arg(recorded.height));
+            }
         }
         const bool senderPaced = info.sender_generation == presentation.generation
             && info.sender_scene_epoch == presentation.scene_epoch
@@ -640,6 +660,7 @@ public:
 
     void frameSwapped() override
     {
+        m_windowSwapCount.fetch_add(1);
         if (const auto observation = m_observationActive
                 ? m_presentationObserver.frameSwapped(m_presentationWindow) : std::nullopt;
                 observation && m_runtime && m_runtime->presentationAllowed()
@@ -674,6 +695,7 @@ public:
             m_outputFps.store(double(m_outputCount.exchange(0)) * 1.0e9 / double(now - start));
             m_sampleStart.store(now);
         }
+        logPresentationProgress(now);
     }
 
     QVariantMap frameGenerationStats() const override
@@ -763,6 +785,10 @@ public:
         m_pacer.reset();
         m_swapTimings.reset();
         m_presentationObserver.reset();
+        m_lastPresentationDiagnosticNs = 0;
+        m_lastDiagnosticSwapTotal = 0;
+        m_lastDiagnosticDecodeTotal = 0;
+        m_lastDiagnosticDecodeEpoch = 0;
         m_sourceGeneration = 0;
         m_sourceSceneEpoch = 0;
         m_sourceTimestampNs = 0;
@@ -782,6 +808,8 @@ public:
         m_reportedColorFormat = 0;
         m_reportedColorSpace = 0;
         m_reportedOutputBits = 0;
+        m_reportedOutputMode = -1;
+        m_reportedHdrOutput = false;
         m_rhi = nullptr;
     }
 
@@ -810,6 +838,68 @@ public:
     }
 
 private:
+    void logPresentationProgress(std::uint64_t now)
+    {
+        if (!m_runtime || !m_runtime->presentationAllowed()
+                || (m_lastPresentationDiagnosticNs
+                    && now - m_lastPresentationDiagnosticNs < 5'000'000'000))
+            return;
+
+        const auto swap = m_swapTimings.snapshot();
+        const auto upstream = m_runtime->upstreamProgress();
+        const auto frameAvailability = m_runtime->frameAvailability();
+        const auto windowSwapTotal = m_windowSwapCount.load();
+        if (!m_lastPresentationDiagnosticNs) {
+            m_lastPresentationDiagnosticNs = now;
+            m_lastDiagnosticSwapTotal = swap.swappedFramesTotal;
+            m_lastDiagnosticDecodeTotal = upstream.decodedOutputsTotal;
+            m_lastDiagnosticDecodeEpoch = upstream.decodeEpoch;
+            m_lastDiagnosticFrameCallbacks = frameAvailability.callbacks;
+            m_lastDiagnosticFrameSignals = frameAvailability.signalCount;
+            m_lastDiagnosticWindowSwapTotal = windowSwapTotal;
+            return;
+        }
+
+        const double seconds = double(now - m_lastPresentationDiagnosticNs) / 1.0e9;
+        const double swapFps = double(swap.swappedFramesTotal - m_lastDiagnosticSwapTotal) / seconds;
+        const double frameCallbackFps = frameAvailability.callbacks >= m_lastDiagnosticFrameCallbacks
+            ? double(frameAvailability.callbacks - m_lastDiagnosticFrameCallbacks) / seconds : 0.0;
+        const double frameSignalFps = frameAvailability.signalCount >= m_lastDiagnosticFrameSignals
+            ? double(frameAvailability.signalCount - m_lastDiagnosticFrameSignals) / seconds : 0.0;
+        const double windowSwapFps = windowSwapTotal >= m_lastDiagnosticWindowSwapTotal
+            ? double(windowSwapTotal - m_lastDiagnosticWindowSwapTotal) / seconds : 0.0;
+        const double decodeFps = upstream.hasDecodeTimings
+                && upstream.decodeEpoch == m_lastDiagnosticDecodeEpoch
+                && upstream.decodedOutputsTotal >= m_lastDiagnosticDecodeTotal
+            ? double(upstream.decodedOutputsTotal - m_lastDiagnosticDecodeTotal) / seconds
+            : 0.0;
+        const double p95Ms = swap.available
+            ? double(swap.submitToSwap.p95Ns) / 1.0e6 : 0.0;
+        const double maxMs = swap.available
+            ? double(swap.submitToSwap.maxNs) / 1.0e6 : 0.0;
+        m_runtime->logRenderDiagnostic(QStringLiteral(
+            "presentation-health decode-fps=%1 output-fps=%2 swap-fps=%3 swap-p95-ms=%4 "
+            "swap-max-ms=%5 decode-stalled=%6 frame-callback-fps=%7 frame-signal-fps=%8 "
+            "window-swap-fps=%9 screen-refresh-hz=%10")
+            .arg(decodeFps, 0, 'f', 1)
+            .arg(m_outputFps.load(), 0, 'f', 1)
+            .arg(swapFps, 0, 'f', 1)
+            .arg(p95Ms, 0, 'f', 2)
+            .arg(maxMs, 0, 'f', 2)
+            .arg(upstream.stalled ? 1 : 0)
+            .arg(frameCallbackFps, 0, 'f', 1)
+            .arg(frameSignalFps, 0, 'f', 1)
+            .arg(windowSwapFps, 0, 'f', 1)
+            .arg(m_reportedRefreshRate.load(), 0, 'f', 1));
+        m_lastPresentationDiagnosticNs = now;
+        m_lastDiagnosticSwapTotal = swap.swappedFramesTotal;
+        m_lastDiagnosticDecodeTotal = upstream.decodedOutputsTotal;
+        m_lastDiagnosticDecodeEpoch = upstream.decodeEpoch;
+        m_lastDiagnosticFrameCallbacks = frameAvailability.callbacks;
+        m_lastDiagnosticFrameSignals = frameAvailability.signalCount;
+        m_lastDiagnosticWindowSwapTotal = windowSwapTotal;
+    }
+
     void clearPendingFrame()
     {
         if (m_pendingFrame && m_runtime)
@@ -824,6 +914,8 @@ private:
     std::uint32_t m_reportedColorFormat = 0;
     std::uint32_t m_reportedColorSpace = 0;
     int m_reportedOutputBits = 0;
+    int m_reportedOutputMode = -1;
+    bool m_reportedHdrOutput = false;
     StreamVideoTextureRenderer m_textures;
     std::unique_ptr<StreamFrameSnapshot> m_snapshot;
     quint64 m_snapshotRequest = 0;
@@ -837,6 +929,13 @@ private:
     std::uint64_t m_sourceTimestampNs = 0;
     StreamSwapStallWatchdog m_swapStall;
     bool m_resourceRearmPending = false;
+    std::uint64_t m_lastPresentationDiagnosticNs = 0;
+    std::uint64_t m_lastDiagnosticSwapTotal = 0;
+    quint64 m_lastDiagnosticDecodeTotal = 0;
+    quint64 m_lastDiagnosticDecodeEpoch = 0;
+    quint64 m_lastDiagnosticFrameCallbacks = 0;
+    quint64 m_lastDiagnosticFrameSignals = 0;
+    std::uint64_t m_lastDiagnosticWindowSwapTotal = 0;
     int m_sourceColorSpace = OPENNOW_STREAMER_COLOR_SPACE_SDR709;
     StreamFrameInterpolator m_interpolator;
     StreamFramePacer m_pacer;
@@ -885,6 +984,7 @@ private:
     int m_onTimeStreak = 0;
     std::atomic<FrameGenerationState> m_frameGenerationStatus = FrameGenerationState::Off;
     std::atomic_uint64_t m_outputCount = 0;
+    std::atomic_uint64_t m_windowSwapCount = 0;
     std::atomic_int64_t m_sampleStart = 0;
     std::atomic<double> m_outputFps = 0;
     std::atomic<StreamFramePacer::TimingSource> m_timingSource = StreamFramePacer::TimingSource::None;

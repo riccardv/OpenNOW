@@ -16,6 +16,7 @@ class HdrOutput final : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(bool supported READ supported NOTIFY changed)
+    Q_PROPERTY(bool ready READ ready NOTIFY changed)
     Q_PROPERTY(int outputMode READ outputMode NOTIFY changed)
     Q_PROPERTY(QString status READ status NOTIFY changed)
     Q_PROPERTY(bool chromeRequired READ chromeRequired NOTIFY changed)
@@ -39,6 +40,7 @@ public:
     ~HdrOutput() override;
     void attach(QQuickWindow *window);
     bool supported() const { return m_supported; }
+    bool ready() const { return m_ready; }
     int outputMode() const { return m_mode; }
     bool chromeRequired() const { return m_chromeRequired; }
     QString status() const;
@@ -60,7 +62,7 @@ signals:
 
 private:
     void updateOutput();
-    void publish(State state);
+    void publish(State state, bool ready = true);
     void requestChrome(bool required);
     void invalidateDisplay();
     QPointer<QQuickWindow> m_window;
@@ -71,6 +73,7 @@ private:
     bool m_chromeRequired = false;
     std::unique_ptr<HdrOutputPass> m_outputPass;
     std::unique_ptr<WaylandHdrOutput> m_waylandOutput;
+    bool m_ready = false;
     bool m_supported = false;
     int m_mode = 0;
     DisplayData m_display;

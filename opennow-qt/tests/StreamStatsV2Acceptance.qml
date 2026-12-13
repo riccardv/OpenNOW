@@ -158,6 +158,14 @@ QtObject {
         ShellStore.streamer = {status:"streaming", framesPerSecond:120, pingMs:9, latencyMs:31,
             bitrateMbps:74.6, receiveBitrateMbps:82.1, jitterMs:1.2, packetLossPercent:0, decodeTimeMs:2.1, decoderResidenceMs:6.4,
             mediaBackend:"Vulkan"}
+        const productionHost = find(parent, "desktopStreamOverlayHost")
+        const productionToasts = productionHost ? find(productionHost, "desktopStreamToasts") : null
+        check(productionHost && productionToasts && productionHost.notificationsEnabled
+            && !productionHost.present, "stream notifications do not keep an empty HDR overlay layer active")
+        productionToasts.antiAfkNotice = true
+        check(productionHost.present, "a pending notification presents the HDR overlay")
+        productionToasts.antiAfkNotice = false
+        check(!productionHost.present, "dismissing the last notification releases the HDR overlay")
         ShellStore.connectionHealth.clock = () => fixture.sampleTime
         sample(0)
         const stats = statsComponent.createObject(parent, {width:parent.width, height:parent.height})

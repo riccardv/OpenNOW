@@ -620,14 +620,16 @@ and disables extended-range content, because Qt 6.8 does not reset these on its 
 The same reset is applied after scene-graph recreation; the stream and its video item stay alive.
 
 Linux requires Vulkan HDR surface-format support and a complete, current Wayland
-`color-management-v1` output description with PQ encoding and target luminance above SDR
-reference white. The protocol XML is pinned in `protocols/` so older distribution build
-hosts still compile the observer; only Wayland client headers and `wayland-scanner` are
-needed to generate its bindings. Vulkan formats, EDID capability, and preferred-image hints alone do not
-enable HDR. The observer does not assign the surface color space; Vulkan WSI owns that.
-X11, missing/older color-management support, incomplete or ICC-only descriptions, and
-configurations with more than one Qt screen remain SDR. This is a conservative configured-output
-check, not a measurement of optical display output.
+`color-management-v1` output description with target luminance above its reference white.
+The output's current transfer function (such as gamma 2.2) is not by itself evidence against
+HDR. OpenNOW tags the surface as scRGB or PQ to match the selected swapchain format; if the
+compositor cannot accept that description, the output falls back to SDR. The protocol XML is
+pinned in `protocols/` so older distribution build hosts still compile the observer; only
+Wayland client headers and `wayland-scanner` are needed to generate its bindings. Vulkan formats,
+EDID capability, and preferred-image hints alone do not enable HDR. X11, missing/older
+color-management support, incomplete or ICC-only descriptions, and windows larger than their
+screen remain SDR. This is a conservative configured-output check, not a measurement of optical
+display output.
 
 ABI 6 imported frames carry their PQ/HLG/SDR color space explicitly. The video shader converts
 PQ and HLG BT.2020 to linear scRGB, or performs luminance-based SDR tone mapping after HDR

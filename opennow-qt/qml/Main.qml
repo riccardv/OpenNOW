@@ -1030,7 +1030,7 @@ ApplicationWindow {
         id: desktopStreamOverlay
         notificationsEnabled: window.activeRoute === "stream"
         connectionNotificationsEnabled: window.desktopSurfaceActive
-        layer.enabled: HdrOutput.chromeRequired
+        layer.enabled: HdrOutput.chromeRequired && desktopStreamOverlay.present
         layer.effect: HdrChromeEffect {}
         anchors.fill: parent
         frameGenerationStats: window.frameGenerationStats

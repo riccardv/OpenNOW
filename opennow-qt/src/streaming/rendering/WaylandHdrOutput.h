@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QRect>
 #include <array>
 #include <memory>
 
@@ -10,8 +11,17 @@ class WaylandHdrOutput final : public QObject
 {
     Q_OBJECT
 public:
+    enum class SurfaceColorSpace {
+        Sdr,
+        ScRgb,
+        Hdr10
+    };
+
     struct State {
+        bool ready = false;
         bool supported = false;
+        bool supportsScRgb = false;
+        bool supportsHdr10 = false;
         bool targetLuminanceProvided = false;
         float whiteNits = 203.0f;
         float minimumNits = 0.0f;
@@ -24,6 +34,9 @@ public:
     explicit WaylandHdrOutput(QObject *parent = nullptr);
     ~WaylandHdrOutput() override;
     void attach(QWindow *window);
+    void requestSurfaceColorSpace(SurfaceColorSpace colorSpace);
+    [[nodiscard]] bool surfaceColorSpaceReady(SurfaceColorSpace colorSpace) const;
+    [[nodiscard]] bool surfaceColorSpaceFailed(SurfaceColorSpace colorSpace) const;
     [[nodiscard]] State state() const;
 
 signals:
@@ -38,8 +51,7 @@ private:
         bool ready = false;
         bool complete = false;
         bool primaries = false;
-        bool pq = false;
-        bool power = false;
+        bool transferFunction = false;
         bool icc = false;
         bool luminances = false;
         bool targetLuminance = false;
@@ -53,6 +65,8 @@ private:
         std::array<double, 8> targetPrimariesValue{};
     };
     [[nodiscard]] static State stateForDescription(const Description &description);
+    // Wayland exposes no global window position, so only the size is comparable.
+    [[nodiscard]] static bool frameFitsScreen(const QRect &frame, const QRect &screen);
     void publish(State value);
     struct Private;
     std::unique_ptr<Private> d;

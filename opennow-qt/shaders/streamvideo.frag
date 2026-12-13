@@ -11,13 +11,15 @@ layout(std140, binding = 0) uniform Composition {
     vec4 colorParameters;
 };
 layout(binding = 1) uniform sampler2D videoTexture;
+layout(binding = 2) uniform sampler2D pqLut;
 void main()
 {
     vec2 uv = (itemPosition - videoRect.xy) / max(videoRect.zw, vec2(1.0));
     vec3 color = vec3(0.0);
     if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
         color = videoColor(texture(videoTexture, uv).rgb, colorParameters.x,
-                           colorParameters.y, colorParameters.z, colorParameters.w);
+                           colorParameters.y, colorParameters.z, colorParameters.w,
+                           pqLut, parameters.z);
         if (colorParameters.y < 0.5 && parameters.y > 0.0) {
             uvec2 pixel = uvec2(gl_FragCoord.xy) & uvec2(7u);
             uint rank = ((pixel.x ^ pixel.y) & 1u) * 32u + (pixel.y & 1u) * 16u

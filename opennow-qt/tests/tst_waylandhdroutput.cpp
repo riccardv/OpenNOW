@@ -15,7 +15,7 @@ class WaylandHdrOutputTest : public QObject
     static Description hdrDescription()
     {
         Description value;
-        value.ready = value.complete = value.primaries = value.pq = true;
+        value.ready = value.complete = value.primaries = value.transferFunction = true;
         value.luminances = value.targetLuminance = true;
         value.minimum = value.targetMinimum = 0.005;
         value.maximum = 10000;
@@ -29,7 +29,9 @@ private slots:
     void configuredPqWithHeadroom()
     {
         auto value = hdrDescription();
-        for (double white : {80.0, 203.0, 500.0}) {
+        // Compositors scale the reference white with the display brightness, so a dimmed
+        // HDR output legitimately reports a white well below 80 nits.
+        for (double white : {58.0, 80.0, 203.0, 500.0}) {
             value.white = white;
             const auto state = WaylandHdrOutput::stateForDescription(value);
             QVERIFY(state.supported);
@@ -39,12 +41,16 @@ private slots:
 
     void incompleteDescriptionsFailClosed()
     {
-        QVERIFY(!WaylandHdrOutput::stateForDescription({}).supported);
+        const auto emptyState = WaylandHdrOutput::stateForDescription({});
+        QVERIFY(emptyState.ready);
+        QVERIFY(!emptyState.supported);
         for (bool Description::*field : {&Description::ready, &Description::complete,
-                 &Description::primaries, &Description::pq, &Description::luminances}) {
+                 &Description::primaries, &Description::transferFunction,
+                 &Description::luminances}) {
             auto value = hdrDescription();
             value.*field = false;
             const auto state = WaylandHdrOutput::stateForDescription(value);
+            QVERIFY(state.ready);
             QVERIFY(!state.supported);
             QCOMPARE(state.whiteNits, 203.0f);
         }
@@ -71,13 +77,14 @@ private slots:
         }
     }
 
-    void sdrAndIccAreNotHdrEvidence()
+    void transferFunctionDoesNotDetermineHdrHeadroom()
     {
         auto value = hdrDescription();
-        value.pq = false;
+        QVERIFY(WaylandHdrOutput::stateForDescription(value).supported);
+        value.targetMaximum = value.white;
         QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
         value = hdrDescription();
-        value.power = true;
+        value.transferFunction = false;
         QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
         value = hdrDescription();
         value.icc = true;
@@ -105,7 +112,7 @@ private slots:
                 QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
             }
         }
-        for (double white : {0.0, 79.0, 501.0}) {
+        for (double white : {0.0, 501.0}) {
             auto value = hdrDescription();
             value.white = white;
             QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
@@ -177,7 +184,18 @@ private slots:
         for (double coordinate : state.targetPrimaries) QCOMPARE(coordinate, 0.0);
     }
 
-    void containedGeometryChangesKeepHdrUntilWindowLeavesOutput()
+    void windowFitsScreenIgnoresStaleWaylandPosition()
+    {
+        const QRect secondScreen(3840, 0, 3840, 2160);
+        QVERIFY(WaylandHdrOutput::frameFitsScreen(QRect(0, 0, 1280, 720), secondScreen));
+        QVERIFY(WaylandHdrOutput::frameFitsScreen(QRect(100, 100, 3840, 2160), secondScreen));
+        QVERIFY(!WaylandHdrOutput::frameFitsScreen(QRect(0, 0, 3841, 2160), secondScreen));
+        QVERIFY(!WaylandHdrOutput::frameFitsScreen(QRect(0, 0, 3840, 2161), secondScreen));
+        QVERIFY(!WaylandHdrOutput::frameFitsScreen(QRect(), secondScreen));
+        QVERIFY(!WaylandHdrOutput::frameFitsScreen(QRect(0, 0, 100, 100), QRect()));
+    }
+
+    void containedGeometryChangesKeepHdrUntilWindowExceedsScreen()
     {
         QWindow window;
         const QRect screenGeometry = window.screen()->geometry();
@@ -187,7 +205,7 @@ private slots:
         WaylandHdrOutput observer;
         observer.attach(&window);
         QCoreApplication::processEvents();
-        QVERIFY(screenGeometry.contains(window.frameGeometry()));
+        QVERIFY(WaylandHdrOutput::frameFitsScreen(window.frameGeometry(), screenGeometry));
 
         observer.publish(WaylandHdrOutput::stateForDescription(hdrDescription()));
         QSignalSpy changes(&observer, &WaylandHdrOutput::changed);
@@ -197,33 +215,38 @@ private slots:
         QVERIFY(observer.state().supported);
         QCOMPARE(changes.count(), 0);
 
-        window.setX(screenGeometry.right() - 32);
+        window.resize(screenGeometry.width() + 1, 160);
         QTRY_VERIFY(!observer.state().supported);
-        QCOMPARE(changes.count(), 1);
+        QTRY_VERIFY(observer.state().ready);
+        QVERIFY(changes.count() > 0);
 
+        window.resize(160, 160);
         window.setPosition(inside);
-        QCoreApplication::processEvents();
+        QTRY_VERIFY(observer.state().ready);
         QVERIFY(!observer.state().supported);
-        QCOMPARE(changes.count(), 1);
     }
 
     void nonWaylandAndWindowLifecycleFailClosed()
     {
         QVERIFY(!QGuiApplication::platformName().startsWith(QStringLiteral("wayland")));
         WaylandHdrOutput observer;
+        QVERIFY(!observer.state().ready);
         QVERIFY(!observer.state().supported);
         {
             QWindow window;
             observer.attach(&window);
             window.show();
             QCoreApplication::processEvents();
+            QTRY_VERIFY(observer.state().ready);
             QVERIFY(!observer.state().supported);
             window.resize(100, 100);
             window.destroy();
             QCoreApplication::processEvents();
+            QTRY_VERIFY(observer.state().ready);
             QVERIFY(!observer.state().supported);
             window.create();
             QCoreApplication::processEvents();
+            QTRY_VERIFY(observer.state().ready);
             QVERIFY(!observer.state().supported);
         }
         QCoreApplication::processEvents();

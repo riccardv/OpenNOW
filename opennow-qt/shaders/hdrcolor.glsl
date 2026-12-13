@@ -18,6 +18,15 @@ vec3 pqToNits(vec3 value)
         / max(18.8515625 - 18.6875 * p, 0.000001), vec3(1.0 / 0.1593017578125));
 }
 
+vec3 pqToNits(vec3 value, sampler2D lut)
+{
+    const float lutSize = 4096.0;
+    vec3 coordinate = (clamp(value, 0.0, 1.0) * (lutSize - 1.0) + 0.5) / lutSize;
+    return 10000.0 * vec3(texture(lut, vec2(coordinate.r, 0.5)).r,
+                          texture(lut, vec2(coordinate.g, 0.5)).r,
+                          texture(lut, vec2(coordinate.b, 0.5)).r);
+}
+
 vec3 nitsToPq(vec3 value)
 {
     vec3 p = pow(clamp(value / 10000.0, 0.0, 1.0), vec3(0.1593017578125));
@@ -67,6 +76,15 @@ vec3 outputColor(vec3 nits709, float outputMode, float whiteNits)
     return nits709 / 80.0;
 }
 
+vec3 hdrVideoColor(vec3 nits, float outputMode, float whiteNits, float hdrSupported)
+{
+    if (outputMode < 0.5 || hdrSupported < 0.5) {
+        vec3 sdr = toneMapToSdr(nits, whiteNits);
+        return outputMode < 0.5 ? linearToSdr(sdr) : outputColor(sdr * whiteNits, outputMode, whiteNits);
+    }
+    return outputColor(nits, outputMode, whiteNits);
+}
+
 vec3 videoColor(vec3 encoded, float sourceSpace, float outputMode, float whiteNits, float hdrSupported)
 {
     if (sourceSpace < 0.5) {
@@ -74,9 +92,18 @@ vec3 videoColor(vec3 encoded, float sourceSpace, float outputMode, float whiteNi
         return outputColor(sdrToLinear(encoded) * whiteNits, outputMode, whiteNits);
     }
     vec3 nits = bt2020To709(sourceSpace < 1.5 ? pqToNits(encoded) : hlgToNits(encoded));
-    if (outputMode < 0.5 || hdrSupported < 0.5) {
-        vec3 sdr = toneMapToSdr(nits, whiteNits);
-        return outputMode < 0.5 ? linearToSdr(sdr) : outputColor(sdr * whiteNits, outputMode, whiteNits);
+    return hdrVideoColor(nits, outputMode, whiteNits, hdrSupported);
+}
+
+vec3 videoColor(vec3 encoded, float sourceSpace, float outputMode, float whiteNits,
+                float hdrSupported, sampler2D pqLut, float pqLutEnabled)
+{
+    if (sourceSpace < 0.5) {
+        if (outputMode < 0.5) return encoded;
+        return outputColor(sdrToLinear(encoded) * whiteNits, outputMode, whiteNits);
     }
-    return outputColor(nits, outputMode, whiteNits);
+    vec3 sourceNits = sourceSpace < 1.5
+        ? (pqLutEnabled > 0.5 ? pqToNits(encoded, pqLut) : pqToNits(encoded))
+        : hlgToNits(encoded);
+    return hdrVideoColor(bt2020To709(sourceNits), outputMode, whiteNits, hdrSupported);
 }

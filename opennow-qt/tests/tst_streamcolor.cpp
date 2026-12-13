@@ -277,6 +277,10 @@ private slots:
         const auto *pixels = reinterpret_cast<const qfloat16 *>(data.constData());
         const float first = float(pixels[0]);
         QVERIFY(first > 10.0f);
+        const double p = std::pow(769.0 / 1023.0, 1.0 / 78.84375);
+        const double expected = 10000.0 * std::pow(std::max(p - 0.8359375, 0.0)
+            / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125) / 80.0;
+        QVERIFY(std::abs(first - expected) < 0.02);
         for (int pixel = 0; pixel < source->pixelSize().width() * tileSize; ++pixel) {
             QCOMPARE(float(pixels[pixel * 4]), first);
             QVERIFY(std::abs(float(pixels[pixel * 4 + 1]) - first) < 0.01f);

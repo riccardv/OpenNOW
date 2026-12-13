@@ -177,6 +177,8 @@ struct NativeStreamRuntime::CallbackState final
     bool accepting = true;
     bool drainScheduled = false;
     bool framePending = false;
+    quint64 frameCallbacksTotal = 0;
+    quint64 frameSignalsTotal = 0;
     quint64 rumbleEpoch = 0;
 };
 
@@ -421,6 +423,18 @@ quint64 NativeStreamRuntime::presentationGeneration() const
 NativeStreamRuntime::UpstreamProgress NativeStreamRuntime::upstreamProgress() const
 {
     return d->upstreamProgressSamples.read();
+}
+
+NativeStreamRuntime::FrameAvailability NativeStreamRuntime::frameAvailability() const
+{
+    std::shared_ptr<CallbackState> callbacks;
+    {
+        const std::shared_lock lock(d->handleMutex);
+        callbacks = d->callbackState;
+    }
+    if (!callbacks) return {};
+    const std::lock_guard lock(callbacks->mutex);
+    return {callbacks->frameCallbacksTotal, callbacks->frameSignalsTotal};
 }
 
 bool NativeStreamRuntime::presentationAllowed() const
@@ -1158,6 +1172,7 @@ void NativeStreamRuntime::enqueueFrameAvailable(CallbackState *state)
     {
         const std::lock_guard lock(state->mutex);
         if (!state->accepting) return;
+        ++state->frameCallbacksTotal;
         state->framePending = true;
         if (!state->drainScheduled) {
             state->drainScheduled = true;
@@ -1207,6 +1222,7 @@ void NativeStreamRuntime::drainCallbacks(const std::shared_ptr<CallbackState> &s
         dropped = std::exchange(state->dropped, 0);
         rumbleEpoch = state->rumbleEpoch;
         framePending = std::exchange(state->framePending, false);
+        if (framePending) ++state->frameSignalsTotal;
         reschedule = !state->pending.isEmpty() || state->framePending;
         if (!reschedule) state->drainScheduled = false;
     }

@@ -5,10 +5,13 @@
 #include <QFile>
 #include <QMatrix4x4>
 #include <QRectF>
+#include <qfloat16.h>
 #include <rhi/qrhi.h>
 #include <rhi/qshader.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <memory>
 
 // Render-thread owner for imported video textures and the scene-graph material.
@@ -17,6 +20,8 @@
 class StreamVideoTextureRenderer
 {
 public:
+    static constexpr int PqLutSize = 4096;
+
     ~StreamVideoTextureRenderer() { release(); }
 
     void initialize(QRhi *rhi, QRhiRenderTarget *target)
@@ -82,6 +87,7 @@ public:
                                              QRhiSampler::ClampToEdge));
             if (!m_sampler->create()) { m_sampler.reset(); return false; }
         }
+        m_composition[26] = preparePqLut(cb) ? 1.0f : 0.0f;
         auto *updates = m_rhi->nextResourceUpdateBatch();
         updates->updateDynamicBuffer(m_uniforms.get(), 0, 128, m_composition.data());
         cb->resourceUpdate(updates);
@@ -122,7 +128,10 @@ public:
                     0, QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage,
                     m_uniforms.get()),
                 QRhiShaderResourceBinding::sampledTexture(
-                    1, QRhiShaderResourceBinding::FragmentStage, entry.texture.get(), m_sampler.get())
+                    1, QRhiShaderResourceBinding::FragmentStage, entry.texture.get(), m_sampler.get()),
+                QRhiShaderResourceBinding::sampledTexture(
+                    2, QRhiShaderResourceBinding::FragmentStage,
+                    pqLookupOr(entry.texture.get()), m_sampler.get())
             });
             if (!entry.bindings->create()) {
                 entry.bindings.reset();
@@ -173,7 +182,10 @@ public:
                         0, QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage,
                         m_uniforms.get()),
                     QRhiShaderResourceBinding::sampledTexture(
-                        1, QRhiShaderResourceBinding::FragmentStage, texture, m_sampler.get())
+                        1, QRhiShaderResourceBinding::FragmentStage, texture, m_sampler.get()),
+                    QRhiShaderResourceBinding::sampledTexture(
+                        2, QRhiShaderResourceBinding::FragmentStage,
+                        pqLookupOr(texture), m_sampler.get())
                 });
                 if (!entry.bindings->create()) { entry.bindings.reset(); return false; }
                 entry.texture = texture;
@@ -217,7 +229,9 @@ public:
                 QRhiShaderResourceBinding::VertexStage | QRhiShaderResourceBinding::FragmentStage,
                 m_uniforms.get()),
             QRhiShaderResourceBinding::sampledTexture(1,
-                QRhiShaderResourceBinding::FragmentStage, output, m_sampler.get())});
+                QRhiShaderResourceBinding::FragmentStage, output, m_sampler.get()),
+            QRhiShaderResourceBinding::sampledTexture(2,
+                QRhiShaderResourceBinding::FragmentStage, pqLookupOr(output), m_sampler.get())});
         if (!m_fsrBinding->create()) { m_fsrBinding.reset(); return; }
         m_fsrOutputId = output->globalResourceId();
     }
@@ -241,6 +255,8 @@ public:
         clearFrames();
         m_uniforms.reset();
         m_sampler.reset();
+        m_pqLut.reset();
+        m_pqLutAttempted = false;
         m_rhi = nullptr;
         m_target = nullptr;
         m_passFormat.clear();
@@ -266,6 +282,49 @@ public:
     quint64 fsrResourceGeneration() const { return m_fsr.resourceGeneration(); }
 
 private:
+    bool preparePqLut(QRhiCommandBuffer *cb)
+    {
+        if (m_pqLutAttempted) return bool(m_pqLut);
+        m_pqLutAttempted = true;
+        std::unique_ptr<QRhiTexture> lut(
+            m_rhi->newTexture(QRhiTexture::RGBA16F, QSize(PqLutSize, 1), 1));
+        if (!lut || !lut->create()) {
+            qWarning("Could not create the PQ EOTF lookup texture; using exact shader conversion.");
+            return false;
+        }
+
+        QByteArray pixels(PqLutSize * 4 * int(sizeof(qfloat16)), Qt::Uninitialized);
+        for (int index = 0; index < PqLutSize; ++index) {
+            const double encoded = double(index) / double(PqLutSize - 1);
+            const double p = std::pow(encoded, 1.0 / 78.84375);
+            const double numerator = (std::max)(p - 0.8359375, 0.0);
+            const double denominator = (std::max)(18.8515625 - 18.6875 * p, 0.000001);
+            const qfloat16 nits = qfloat16(float(std::pow(numerator / denominator,
+                1.0 / 0.1593017578125)));
+            const qfloat16 alpha = qfloat16(1.0f);
+            auto *pixel = pixels.data() + index * 4 * int(sizeof(qfloat16));
+            for (int channel = 0; channel < 3; ++channel)
+                std::memcpy(pixel + channel * int(sizeof(qfloat16)), &nits, sizeof(nits));
+            std::memcpy(pixel + 3 * int(sizeof(qfloat16)), &alpha, sizeof(alpha));
+        }
+        auto *updates = m_rhi->nextResourceUpdateBatch();
+        if (!updates) {
+            qWarning("Could not allocate a resource update for the PQ EOTF lookup texture; using exact shader conversion.");
+            return false;
+        }
+        updates->uploadTexture(lut.get(), QRhiTextureUploadDescription({
+            QRhiTextureUploadEntry(0, 0, QRhiTextureSubresourceUploadDescription(pixels))
+        }));
+        cb->resourceUpdate(updates);
+        m_pqLut = std::move(lut);
+        return true;
+    }
+
+    QRhiTexture *pqLookupOr(QRhiTexture *fallback) const
+    {
+        return m_pqLut ? m_pqLut.get() : fallback;
+    }
+
     void clearUpscaling()
     {
         m_fsrBinding.reset();
@@ -340,6 +399,7 @@ private:
     std::array<std::unique_ptr<QRhiGraphicsPipeline>, 2> m_pipelines;
     std::unique_ptr<QRhiSampler> m_sampler;
     std::unique_ptr<QRhiBuffer> m_uniforms;
+    std::unique_ptr<QRhiTexture> m_pqLut;
     std::array<float, 32> m_composition{};
     QVector<quint32> m_passFormat;
     size_t m_currentSlot = 0;
@@ -347,4 +407,5 @@ private:
     QString m_importFailure;
     int m_sampleCount = 1;
     int m_outputBits = 0;
+    bool m_pqLutAttempted = false;
 };
