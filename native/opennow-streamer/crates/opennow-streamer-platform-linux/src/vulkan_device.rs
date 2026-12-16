@@ -327,12 +327,19 @@ pub(crate) fn score_physical_device_with_preferences(
     }
 
     // Isolation check:
-    // Either the graphics queue family has count > 1 (can split Qt queue from native),
-    // or if count == 1, there must be separate compute and decode queue families.
+    // Either a graphics family has a spare queue, or non-graphics families provide
+    // the native compute/copy and video decode queues.
     let can_isolate = queue_families
         .iter()
         .any(|q| q.queue_flags.contains(ash::vk::QueueFlags::GRAPHICS) && q.queue_count > 1)
-        || (has_compute && has_video_decode);
+        || (queue_families.iter().any(|q| {
+            !q.queue_flags.contains(ash::vk::QueueFlags::GRAPHICS)
+                && q.queue_flags.contains(ash::vk::QueueFlags::COMPUTE)
+        }) && queue_families.iter().any(|q| {
+            !q.queue_flags.contains(ash::vk::QueueFlags::GRAPHICS)
+                && q.queue_flags
+                    .contains(ash::vk::QueueFlags::VIDEO_DECODE_KHR)
+        }));
 
     if can_isolate {
         score += 2_000;
@@ -373,6 +380,30 @@ mod implementation {
     use ffmpeg_next::ffi;
     use std::{ffi::CStr, ptr};
 
+    struct Candidate {
+        index: usize,
+        name: String,
+        score: i64,
+        uuid: [u8; vk::UUID_SIZE],
+    }
+
+    fn device_uuid(instance: &ash::Instance, physical: vk::PhysicalDevice) -> [u8; vk::UUID_SIZE] {
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+        unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+        id.device_uuid
+    }
+
+    fn selection_name_is_unambiguous(index: usize, name: &str, names: &[String]) -> bool {
+        let first = name.trim_start().trim_start_matches(['+', '-']);
+        !name.is_empty()
+            && !first.starts_with(|c: char| c.is_ascii_digit())
+            && !names
+                .iter()
+                .enumerate()
+                .any(|(other, other_name)| other != index && other_name.contains(name))
+    }
+
     fn build_options(hdr_colorspace: bool) -> *mut ffi::AVDictionary {
         let mut options = ptr::null_mut();
         let instance_extensions = if hdr_colorspace {
@@ -411,37 +442,42 @@ mod implementation {
         });
 
         // Enumerate and score candidate physical devices using a temporary instance.
-        let mut candidates: Vec<(usize, String, i64)> = Vec::new();
+        let mut candidates = Vec::new();
+        let mut names = Vec::new();
         let mut no_decode: Vec<String> = Vec::new();
         let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
         let instance_create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
-        if let Ok(temp_instance) = unsafe { entry.create_instance(&instance_create_info, None) } {
-            if let Ok(devices) = unsafe { temp_instance.enumerate_physical_devices() } {
-                for (index, &device) in devices.iter().enumerate() {
-                    let props = unsafe { temp_instance.get_physical_device_properties(device) };
-                    if !super::physical_device_allowed(props.device_type) {
-                        continue;
-                    }
-                    let queues = unsafe {
-                        temp_instance.get_physical_device_queue_family_properties(device)
-                    };
-                    let adapter = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
-                        .to_string_lossy()
-                        .into_owned();
-                    // Without a video decode queue, FFmpeg's Vulkan device setup
-                    // fetches a queue that does not exist and the gamescope WSI
-                    // layer aborts on the NULL VkQueue (Turnip, Adreno 740).
-                    if !has_video_decode_queue(&queues) {
-                        no_decode.push(adapter);
-                        continue;
-                    }
-                    let score = score_physical_device(index, &props, &queues);
-                    candidates.push((index, adapter, score));
+        let temp_instance = unsafe { entry.create_instance(&instance_create_info, None) }
+            .map_err(|error| Error::unavailable(Subsystem::Vulkan, error.to_string()))?;
+        let devices = unsafe { temp_instance.enumerate_physical_devices() };
+        if let Ok(devices) = &devices {
+            for (index, &device) in devices.iter().enumerate() {
+                let props = unsafe { temp_instance.get_physical_device_properties(device) };
+                let adapter = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                names.push(adapter.clone());
+                if !super::physical_device_allowed(props.device_type) {
+                    continue;
                 }
+                let queues =
+                    unsafe { temp_instance.get_physical_device_queue_family_properties(device) };
+                // FFmpeg can fetch a nonexistent queue and abort without a decode family.
+                if !has_video_decode_queue(&queues) {
+                    no_decode.push(adapter);
+                    continue;
+                }
+                candidates.push(Candidate {
+                    index,
+                    name: adapter,
+                    score: score_physical_device(index, &props, &queues),
+                    uuid: device_uuid(&temp_instance, device),
+                });
             }
-            unsafe { temp_instance.destroy_instance(None) };
         }
-        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.2));
+        unsafe { temp_instance.destroy_instance(None) };
+        devices.map_err(|error| Error::unavailable(Subsystem::Vulkan, error.to_string()))?;
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.score));
         if candidates.is_empty() && !no_decode.is_empty() {
             return Err(Error::unavailable(
                 Subsystem::Vulkan,
@@ -452,40 +488,38 @@ mod implementation {
             ));
         }
 
-        if cfg!(feature = "hardware-only") && candidates.is_empty() {
+        if candidates.is_empty() {
             return Err(Error::unavailable(
                 Subsystem::Vulkan,
-                "hardware-only build found no hardware Vulkan GPU",
+                "shared Vulkan device creation failed: no suitable candidate device found",
             ));
         }
-        let candidate_indices: Vec<(Option<usize>, String)> = if candidates.is_empty() {
-            vec![(None, "default".to_string())]
-        } else {
-            candidates
-                .into_iter()
-                .map(|(idx, name, score)| {
-                    (Some(idx), format!("{name} (index {idx}, score {score})"))
-                })
-                .collect()
-        };
 
         let mut rejections = Vec::new();
-        for (candidate_idx, candidate_name) in candidate_indices {
+        for candidate in candidates {
+            let candidate_name = format!(
+                "{} (index {}, score {})",
+                candidate.name, candidate.index, candidate.score
+            );
+            if !selection_name_is_unambiguous(candidate.index, &candidate.name, &names) {
+                rejections.push(format!(
+                    "candidate Vulkan device {candidate_name} cannot be uniquely selected by FFmpeg"
+                ));
+                continue;
+            }
             let mut device = ptr::null_mut();
             let mut options = build_options(hdr_colorspace);
 
-            let device_param =
-                candidate_idx.and_then(|idx| std::ffi::CString::new(idx.to_string()).ok());
-            let device_param_ptr = device_param
-                .as_ref()
-                .map(|s| s.as_ptr())
-                .unwrap_or(ptr::null());
+            // Vulkan enumeration order can differ between this instance and FFmpeg's.
+            let device_param = std::ffi::CString::new(candidate.name).map_err(|error| {
+                Error::unavailable(Subsystem::Vulkan, format!("invalid device name: {error}"))
+            })?;
 
             let result = unsafe {
                 ffi::av_hwdevice_ctx_create(
                     &mut device,
                     ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
-                    device_param_ptr,
+                    device_param.as_ptr(),
                     options,
                     0,
                 )
@@ -502,7 +536,7 @@ mod implementation {
                 continue;
             }
 
-            let initialized = unsafe { initialize(device) };
+            let initialized = unsafe { initialize(device, &candidate.uuid) };
             match initialized {
                 Ok(owner) => return Ok(Arc::new(owner)),
                 Err(error) => {
@@ -542,7 +576,10 @@ mod implementation {
         ))
     }
 
-    unsafe fn initialize(device: *mut ffi::AVBufferRef) -> Result<SharedVulkanDevice> {
+    unsafe fn initialize(
+        device: *mut ffi::AVBufferRef,
+        expected_uuid: &[u8; vk::UUID_SIZE],
+    ) -> Result<SharedVulkanDevice> {
         let context = unsafe { &mut *((*device).data.cast::<ffi::AVHWDeviceContext>()) };
         let vulkan = unsafe { &mut *context.hwctx.cast::<ffi::AVVulkanDeviceContext>() };
         let entry = unsafe { ash::Entry::load() }
@@ -554,6 +591,12 @@ mod implementation {
             )
         };
         let physical = vk::PhysicalDevice::from_raw(vulkan.phys_dev as u64);
+        if &device_uuid(&instance, physical) != expected_uuid {
+            return Err(Error::unavailable(
+                Subsystem::Vulkan,
+                "FFmpeg selected a different Vulkan physical device than the candidate",
+            ));
+        }
         let logical = unsafe {
             ash::Device::load(
                 instance.fp_v1_0(),
@@ -697,28 +740,35 @@ mod implementation {
     fn reserve_graphics_queue(
         families: &mut Vec<ffi::AVVulkanDeviceQueueFamily>,
     ) -> Result<(u32, u32, u32)> {
-        let family = families
+        let (index, count) = families
             .iter()
-            .find(|family| family.flags & vk::QueueFlags::GRAPHICS.as_raw() != 0)
+            .filter(|family| family.flags & vk::QueueFlags::GRAPHICS.as_raw() != 0)
+            .filter_map(|family| {
+                let index = family.idx;
+                if index < 0 {
+                    return None;
+                }
+                let count = families
+                    .iter()
+                    .filter(|candidate| candidate.idx == index)
+                    .map(|candidate| candidate.num)
+                    .min()
+                    .unwrap_or(0);
+                (count > 0).then_some((index, count))
+            })
+            .reduce(|best, candidate| {
+                if candidate.1 > best.1 {
+                    candidate
+                } else {
+                    best
+                }
+            })
             .ok_or_else(|| {
                 Error::unavailable(
                     Subsystem::Vulkan,
-                    "shared Vulkan device has no graphics queue",
+                    "shared Vulkan device has no usable graphics queue",
                 )
             })?;
-        let index = family.idx;
-        let count = families
-            .iter()
-            .filter(|family| family.idx == index)
-            .map(|family| family.num)
-            .min()
-            .unwrap_or(0);
-        if index < 0 || count < 1 {
-            return Err(Error::unavailable(
-                Subsystem::Vulkan,
-                "shared Vulkan device has no usable graphics queue",
-            ));
-        }
         if count == 1 {
             let native = families
                 .iter()
@@ -943,6 +993,25 @@ mod implementation {
         use super::*;
 
         #[test]
+        fn ffmpeg_selection_rejects_names_that_do_not_identify_one_device() {
+            let names = vec!["Intel Graphics".to_owned(), "NVIDIA Graphics".to_owned()];
+            assert!(selection_name_is_unambiguous(1, "NVIDIA Graphics", &names));
+            let duplicate = vec!["NVIDIA Graphics".to_owned(), "NVIDIA Graphics".to_owned()];
+            assert!(!selection_name_is_unambiguous(
+                1,
+                "NVIDIA Graphics",
+                &duplicate
+            ));
+            let overlapping = vec!["GPU Pro".to_owned(), "GPU".to_owned()];
+            assert!(!selection_name_is_unambiguous(1, "GPU", &overlapping));
+            assert!(!selection_name_is_unambiguous(
+                0,
+                "123 GPU",
+                &["123 GPU".to_owned()]
+            ));
+        }
+
+        #[test]
         fn decoder_output_admission_rejects_competing_planar_formats() {
             for (expected, competing) in [
                 (
@@ -1060,13 +1129,51 @@ mod implementation {
 
         #[test]
         fn single_graphics_queue_is_rejected() {
-            let mut families = vec![ffi::AVVulkanDeviceQueueFamily {
-                idx: 0,
-                num: 1,
-                flags: vk::QueueFlags::GRAPHICS.as_raw(),
-                video_caps: 0,
-            }];
+            let mut families = vec![
+                ffi::AVVulkanDeviceQueueFamily {
+                    idx: 0,
+                    num: 1,
+                    flags: (vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE).as_raw(),
+                    video_caps: 0,
+                },
+                ffi::AVVulkanDeviceQueueFamily {
+                    idx: 1,
+                    num: 1,
+                    flags: vk::QueueFlags::VIDEO_DECODE_KHR.as_raw(),
+                    video_caps: 1,
+                },
+            ];
             assert!(reserve_graphics_queue(&mut families).is_err());
+        }
+
+        #[test]
+        fn graphics_queue_reservation_prefers_a_family_with_a_spare_queue() {
+            let mut families = vec![
+                ffi::AVVulkanDeviceQueueFamily {
+                    idx: 0,
+                    num: 1,
+                    flags: vk::QueueFlags::GRAPHICS.as_raw(),
+                    video_caps: 0,
+                },
+                ffi::AVVulkanDeviceQueueFamily {
+                    idx: 1,
+                    num: 2,
+                    flags: (vk::QueueFlags::GRAPHICS
+                        | vk::QueueFlags::COMPUTE
+                        | vk::QueueFlags::TRANSFER)
+                        .as_raw(),
+                    video_caps: 0,
+                },
+                ffi::AVVulkanDeviceQueueFamily {
+                    idx: 2,
+                    num: 1,
+                    flags: vk::QueueFlags::VIDEO_DECODE_KHR.as_raw(),
+                    video_caps: 1,
+                },
+            ];
+            assert_eq!(reserve_graphics_queue(&mut families).unwrap(), (1, 1, 1));
+            assert_eq!(families[0].num, 1);
+            assert_eq!(families[1].num, 1);
         }
 
         #[test]
@@ -1260,6 +1367,61 @@ mod tests {
         assert!(nvidia_score > intel_score);
         assert!(intel_score < 0);
         assert!(nvidia_score > 0);
+    }
+
+    #[test]
+    #[cfg(feature = "vulkan")]
+    fn score_does_not_treat_graphics_compute_queue_as_a_separate_native_queue() {
+        let properties = ash::vk::PhysicalDeviceProperties {
+            vendor_id: 0x10de,
+            device_type: ash::vk::PhysicalDeviceType::DISCRETE_GPU,
+            ..Default::default()
+        };
+        let queues_without_isolation = vec![
+            ash::vk::QueueFamilyProperties {
+                queue_flags: ash::vk::QueueFlags::GRAPHICS
+                    | ash::vk::QueueFlags::COMPUTE
+                    | ash::vk::QueueFlags::TRANSFER,
+                queue_count: 1,
+                ..Default::default()
+            },
+            ash::vk::QueueFamilyProperties {
+                queue_flags: ash::vk::QueueFlags::VIDEO_DECODE_KHR,
+                queue_count: 1,
+                ..Default::default()
+            },
+        ];
+        let queues_with_isolation = vec![
+            ash::vk::QueueFamilyProperties {
+                queue_flags: ash::vk::QueueFlags::GRAPHICS,
+                queue_count: 1,
+                ..Default::default()
+            },
+            ash::vk::QueueFamilyProperties {
+                queue_flags: ash::vk::QueueFlags::COMPUTE | ash::vk::QueueFlags::TRANSFER,
+                queue_count: 1,
+                ..Default::default()
+            },
+            ash::vk::QueueFamilyProperties {
+                queue_flags: ash::vk::QueueFlags::VIDEO_DECODE_KHR,
+                queue_count: 1,
+                ..Default::default()
+            },
+        ];
+        let preferences = VulkanDevicePreferences::default();
+        let without_isolation = score_physical_device_with_preferences(
+            0,
+            &properties,
+            &queues_without_isolation,
+            &preferences,
+        );
+        let with_isolation = score_physical_device_with_preferences(
+            0,
+            &properties,
+            &queues_with_isolation,
+            &preferences,
+        );
+        assert!(with_isolation > without_isolation);
     }
 
     #[test]
