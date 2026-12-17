@@ -233,9 +233,8 @@ void HdrOutput::updateOutput()
     const bool linear = outputReady && sc->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
     const bool hdr10 = outputReady && (wayland || !linear) && sc->isFormatSupported(QRhiSwapChain::HDR10);
     const auto capable = preferredHdrSwapChainFormat(outputReady, linear, hdr10, wayland);
-    const bool hdrAvailable = capable != QRhiSwapChain::SDR;
     // Keep the library in SDR while allowing the client to request HDR video.
-    const auto desired = desiredHdrSwapChainFormat(capable, wayland, hdrContent);
+    auto desired = desiredHdrSwapChainFormat(capable, wayland, hdrContent);
     if (desired != QRhiSwapChain::SDR && !m_chromeSynchronized) {
         requestChrome(true);
         m_probeRequested.store(true);
@@ -306,7 +305,7 @@ void HdrOutput::updateOutput()
         qInfo("HDR swapchain format transition: current=%d desired=%d backend=%d "
               "output-ready=%d wayland-supported=%d scrgb=%d hdr10=%d active=%d renderable=%d",
               int(sc->format()), int(desired), int(d->rhi->backend()), outputReady,
-              waylandOutput.supported, surfaceScRgbSupported, surfaceHdr10Supported,
+              waylandOutput.supported, linear, hdr10,
               d->hasActiveSwapchain, d->hasRenderableSwapchain);
         changeFormat(desired);
     }
