@@ -17,6 +17,7 @@
 std::atomic<int> HdrOutput::s_mode{0};
 std::atomic<float> HdrOutput::s_whiteNits{203.0f};
 std::atomic<bool> HdrOutput::s_supported{false};
+std::atomic<bool> HdrOutput::s_hdrContent{false};
 
 HdrOutput::HdrOutput(QObject *parent) : QObject(parent)
 {
@@ -190,7 +191,9 @@ void HdrOutput::requestChrome(bool required)
 void HdrOutput::updateOutput()
 {
     if (!m_window) return;
-    const bool probe = m_probeRequested.exchange(false);
+    const bool hdrContent = s_hdrContent.load();
+    const bool probe = m_probeRequested.exchange(false) || hdrContent != m_hdrContent;
+    m_hdrContent = hdrContent;
     auto *d = QQuickWindowPrivate::get(m_window);
     auto *sc = d->swapchain;
     if (!sc || !d->rhi) {
@@ -218,24 +221,21 @@ void HdrOutput::updateOutput()
             && (sc->format() != QRhiSwapChain::HDR10
                 || (m_outputPass && m_outputPass->matches(d->rhi, sc)))) return;
 #if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
-    const bool platformReady = waylandOutput.supported;
+    const bool platformReady = m_waylandOutput->state().supported;
+    constexpr bool wayland = true;
 #else
     const bool platformReady = true;
+    constexpr bool wayland = false;
 #endif
     const bool outputReady = platformReady && (d->rhi->backend() == QRhi::D3D11
         || d->rhi->backend() == QRhi::Vulkan || d->rhi->backend() == QRhi::Metal);
-#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
-    const bool surfaceScRgbSupported = waylandOutput.supportsScRgb;
-    const bool surfaceHdr10Supported = waylandOutput.supportsHdr10;
-#else
-    const bool surfaceScRgbSupported = true;
-    const bool surfaceHdr10Supported = true;
-#endif
-    const bool linearSupported = outputReady && surfaceScRgbSupported
-        && sc->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
-    auto desired = preferredHdrSwapChainFormat(outputReady, linearSupported,
-        outputReady && !linearSupported && surfaceHdr10Supported
-            && sc->isFormatSupported(QRhiSwapChain::HDR10));
+    // KWin can clamp scRGB highlights to SDR white. Prefer absolute PQ on Wayland.
+    const bool linear = outputReady && sc->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
+    const bool hdr10 = outputReady && (wayland || !linear) && sc->isFormatSupported(QRhiSwapChain::HDR10);
+    const auto capable = preferredHdrSwapChainFormat(outputReady, linear, hdr10, wayland);
+    const bool hdrAvailable = capable != QRhiSwapChain::SDR;
+    // Keep the library in SDR while allowing the client to request HDR video.
+    const auto desired = desiredHdrSwapChainFormat(capable, wayland, hdrContent);
     if (desired != QRhiSwapChain::SDR && !m_chromeSynchronized) {
         requestChrome(true);
         m_probeRequested.store(true);
@@ -349,10 +349,12 @@ void HdrOutput::updateOutput()
             ? LinearDisplayReferred : LinearScRgb)
         : sc->format() == QRhiSwapChain::HDR10 ? Hdr10 : Sdr;
     state.mode = state.outputMode == Hdr10 ? LinearScRgb : state.outputMode;
-    state.supported = hdrAvailable && state.mode != Sdr && sc->format() == desired
-        && (state.outputMode != 2 || bool(m_outputPass))
+    state.supported = hdrAvailable && sc->format() == desired
+        && (desired == QRhiSwapChain::SDR
+            || (state.mode != Sdr && (state.outputMode != 2 || bool(m_outputPass))))
         && d->hasActiveSwapchain && d->hasRenderableSwapchain;
-    if (info.limitsType == QRhiSwapChainHdrInfo::ColorComponentValue)
+    if (desired != QRhiSwapChain::SDR
+            && info.limitsType == QRhiSwapChainHdrInfo::ColorComponentValue)
         state.supported = state.supported
             && std::isfinite(info.limits.colorComponentValue.maxColorComponentValue)
             && info.limits.colorComponentValue.maxColorComponentValue > 1.0f;
@@ -366,10 +368,6 @@ void HdrOutput::updateOutput()
             && std::isfinite(info.sdrWhiteLevel) && info.sdrWhiteLevel >= 80.0f
             && info.sdrWhiteLevel <= 500.0f)
         state.whiteNits = info.sdrWhiteLevel;
-#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
-    // Wayland's output white is a target luminance, not the HDR content reference white.
-    if (waylandOutput.supported && state.outputMode != LinearDisplayReferred)
-        state.whiteNits = 203.0f;
-#endif
+    // KWin maps the surface reference white to the configured output brightness.
     publish(state);
 }

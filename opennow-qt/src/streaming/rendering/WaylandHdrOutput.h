@@ -51,7 +51,9 @@ private:
         bool ready = false;
         bool complete = false;
         bool primaries = false;
-        bool transferFunction = false;
+        bool pq = false;
+        bool gamma22 = false;
+        bool power = false;
         bool icc = false;
         bool luminances = false;
         bool targetLuminance = false;

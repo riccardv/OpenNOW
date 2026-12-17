@@ -15,7 +15,7 @@ class WaylandHdrOutputTest : public QObject
     static Description hdrDescription()
     {
         Description value;
-        value.ready = value.complete = value.primaries = value.transferFunction = true;
+        value.ready = value.complete = value.primaries = value.pq = true;
         value.luminances = value.targetLuminance = true;
         value.minimum = value.targetMinimum = 0.005;
         value.maximum = 10000;
@@ -29,9 +29,7 @@ private slots:
     void configuredPqWithHeadroom()
     {
         auto value = hdrDescription();
-        // Compositors scale the reference white with the display brightness, so a dimmed
-        // HDR output legitimately reports a white well below 80 nits.
-        for (double white : {58.0, 80.0, 203.0, 500.0}) {
+        for (double white : {58.0, 80.0, 203.0, 500.0, 501.0, 600.0, 999.0}) {
             value.white = white;
             const auto state = WaylandHdrOutput::stateForDescription(value);
             QVERIFY(state.supported);
@@ -45,7 +43,7 @@ private slots:
         QVERIFY(emptyState.ready);
         QVERIFY(!emptyState.supported);
         for (bool Description::*field : {&Description::ready, &Description::complete,
-                 &Description::primaries, &Description::transferFunction,
+                 &Description::primaries, &Description::pq,
                  &Description::luminances}) {
             auto value = hdrDescription();
             value.*field = false;
@@ -77,14 +75,38 @@ private slots:
         }
     }
 
-    void transferFunctionDoesNotDetermineHdrHeadroom()
+    void kwinGammaDescriptionWithHeadroom()
     {
         auto value = hdrDescription();
-        QVERIFY(WaylandHdrOutput::stateForDescription(value).supported);
-        value.targetMaximum = value.white;
-        QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
-        value = hdrDescription();
-        value.transferFunction = false;
+        value.pq = false;
+        value.gamma22 = true;
+        value.minimum = value.targetMinimum = 0;
+        value.maximum = value.targetMaximum = 700;
+        value.white = 600;
+        const auto state = WaylandHdrOutput::stateForDescription(value);
+        QVERIFY(state.supported);
+        QVERIFY(state.targetLuminanceProvided);
+        QCOMPARE(state.whiteNits, 600.0f);
+        QCOMPARE(state.targetMaximumNits, 700.0f);
+
+        auto sdrWithTarget = value;
+        sdrWithTarget.maximum = value.white;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithTarget).supported);
+        sdrWithTarget.maximum = sdrWithTarget.targetMaximum = 600;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithTarget).supported);
+        sdrWithTarget.maximum = 700;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithTarget).supported);
+
+        auto sdrWithoutTarget = value;
+        sdrWithoutTarget.targetLuminance = false;
+        sdrWithoutTarget.maximum = 600;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(sdrWithoutTarget).supported);
+    }
+
+    void powerAndIccAreNotHdrEvidence()
+    {
+        auto value = hdrDescription();
+        value.power = true;
         QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
         value = hdrDescription();
         value.icc = true;
@@ -112,11 +134,14 @@ private slots:
                 QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
             }
         }
-        for (double white : {0.0, 501.0}) {
+        for (double white : {0.0, 1000.0, 1001.0}) {
             auto value = hdrDescription();
             value.white = white;
             QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
         }
+        auto atPqLimit = hdrDescription();
+        atPqLimit.white = atPqLimit.maximum = atPqLimit.targetMaximum = 10000.0;
+        QVERIFY(!WaylandHdrOutput::stateForDescription(atPqLimit).supported);
         auto value = hdrDescription();
         value.targetMaximum = 10001;
         QVERIFY(!WaylandHdrOutput::stateForDescription(value).supported);
