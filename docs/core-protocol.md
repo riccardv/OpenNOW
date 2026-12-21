@@ -1314,6 +1314,11 @@ CloudMatch receives `sessionRequestData.sdrHdrMode=1` and monitor `sdrHdrMode=1`
 only for this validated HDR request. `requestedStreamingFeatures.trueHdr=false` remains
 separate because TrueHDR is the server's AI SDR-to-HDR filter, not native HDR. CloudMatch
 uses bit-depth/chroma enums `1/0` for 10-bit 4:2:0 and `1/1` for 10-bit 4:4:4.
+On Linux, this HDR desktop request pairs `clientPlatformName=windows` with
+`nv-device-os=WINDOWS`; SDR and SteamOS requests retain their host OS header.
+Native HDR requests also advertise `clientDisplayHdrCapabilities` version 1 with the HDR
+EOTF support flag, plus `requestedStreamingFeatures.sdrColorSpace=2` and
+`hdrColorSpace=4`. SDR requests send null display capabilities and `hdrColorSpace=0`.
 For HDR, monitor `displayData` carries validated output luminance
 when the current output reports it. `desiredContentMaxLuminance` is the peak in nits;
 `desiredContentMinLuminance` is the minimum in 0.0001-nit units, rounded after
@@ -1358,9 +1363,10 @@ display's luminance. Claim and resume requests do not carry monitor settings at 
 they cannot replay one either.
 
 The normalized server response carries `negotiatedStreamProfile.enableHdr: boolean`. It
-comes from the returned session's `sdrHdrMode`, then the returned monitor's mode, then the
-returned session-request mode; missing or unsupported modes mean SDR. An explicit server
-SDR response wins over saved HDR intent. `trueHdr` is not used to infer accepted dynamic
+comes from the returned session's `sdrHdrMode`, then the actual `monitorSettings` mode, then
+the returned session-request mode. The echoed requested-monitor mode is only a final fallback
+for older responses that omit all accepted-mode fields. An explicit server SDR response wins
+over an echoed HDR request and saved HDR intent. `trueHdr` is not used to infer accepted dynamic
 range. Resume preserves that returned mode rather than renegotiating from current settings.
 The claim request intentionally omits monitor settings and requested streaming features, so
 its only copied dynamic-range field is the accepted session `sdrHdrMode`. Fresh creation

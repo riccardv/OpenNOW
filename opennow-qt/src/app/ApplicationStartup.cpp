@@ -134,14 +134,15 @@ static int runApplicationSession(int argc, char *argv[], QString &restartExecuta
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
 #elif defined(Q_OS_MACOS)
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Metal);
-#elif defined(Q_OS_LINUX) || (defined(Q_OS_FREEBSD) && QT_CONFIG(vulkan))
-    // FreeBSD keeps Qt's default API when Qt was built without Vulkan, instead of selecting a
-    // renderer that does not exist. NO_SOFT_RENDERING still rejects such a build below.
-    QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
 #endif
     QQuickStyle::setStyle(u"Basic"_s);
 
     QGuiApplication application(argc, argv);
+#if defined(Q_OS_LINUX) || (defined(Q_OS_FREEBSD) && QT_CONFIG(vulkan))
+    // FreeBSD keeps Qt's default API when Qt was built without Vulkan, instead of selecting a
+    // renderer that does not exist. NO_SOFT_RENDERING still rejects such a build below.
+    QQuickWindow::setGraphicsApi(QSGRendererInterface::Vulkan);
+#endif
 #if (defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)) && defined(NO_SOFT_RENDERING)
 #if !QT_CONFIG(vulkan) || !__has_include(<vulkan/vulkan.h>)
     qCritical("NO_SOFT_RENDERING requires a Qt build with Vulkan support.");
@@ -415,7 +416,7 @@ static int runApplicationSession(int argc, char *argv[], QString &restartExecuta
 #endif
 #if (defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)) && QT_CONFIG(vulkan) && __has_include(<vulkan/vulkan.h>)
 #ifdef NO_SOFT_RENDERING
-    if (!rootWindow || rootWindow->rendererInterface()->graphicsApi() != QSGRendererInterface::Vulkan) {
+    if (!rootWindow || QQuickWindow::graphicsApi() != QSGRendererInterface::Vulkan) {
         qCritical("NO_SOFT_RENDERING requires the Qt Vulkan scene graph; software and other graphics APIs are forbidden.");
         return EXIT_FAILURE;
     }

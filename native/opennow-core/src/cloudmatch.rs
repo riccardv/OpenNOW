@@ -466,7 +466,12 @@ impl CloudMatchService {
             .map_err(|_| invalid("Invalid CloudMatch session URL"))?;
         crate::language::append_session_preferences(&mut url, settings);
         let mut headers = cloudmatch_headers(token, device_id)?;
-        apply_session_client_identity(auth, &mut body, &mut headers);
+        apply_session_client_identity(
+            auth,
+            &mut body,
+            &mut headers,
+            windows_hdr_profile(settings),
+        )?;
         let unresolved = UnresolvedAllocation {
             owner: (auth.provider.idp_id.clone(), auth.user.user_id.clone()),
             provider_code: auth.provider.code.clone(),
@@ -526,6 +531,12 @@ impl CloudMatchService {
                         unresolved_allocation()
                     }
                 })?;
+        if value_i64(&body["sessionRequestData"]["sdrHdrMode"]) == Some(1) {
+            eprintln!(
+                "CloudMatch HDR negotiation {}",
+                hdr_negotiation_evidence(&body, &payload, &headers)
+            );
+        }
         let zone = params["zone"]
             .as_str()
             .filter(|value| !value.trim().is_empty())
@@ -1568,7 +1579,12 @@ impl CloudMatchService {
             }
             let mut body = build_resume_body(&app_id, &resume_session, settings, device_id);
             let mut resume_headers = headers.clone();
-            apply_session_client_identity(auth, &mut body, &mut resume_headers);
+            apply_session_client_identity(
+                auth,
+                &mut body,
+                &mut resume_headers,
+                windows_hdr_profile(settings),
+            )?;
             #[cfg(test)]
             let url = self.fixture_url(url);
             crate::requests::check()?;
@@ -2098,10 +2114,8 @@ fn build_create_body(app_id: &str, params: &Value, settings: &Value, device_id: 
         json!({"key":"SubSessionId","value":random_uuid()}),
         json!({"key":"surroundAudioInfo","value":"2"}),
     ];
-    // requestedStreamingFeatures, field-for-field with the official Bifrost request
-    // builder: reflex, bitDepth, cloudGsync, enabledL4S, mouseMovementFlags, trueHdr,
-    // supportedHidDevices, profile, fallbackToLogicalResolution, hidDevices,
-    // chromaFormat, prefilterMode/Sharpness/NoiseReduction, hudStreamingMode, dlssOverrides.
+    // Keep the official Bifrost feature set and explicitly advertise the color spaces
+    // needed by native HDR sessions.
     // Codec, bitrate ceiling, vsync, channel count, QoS policy, touch support, and the
     // dynamic quality policy are deliberately absent: the official client resolves the
     // codec locally and carries bitrate/policy purely in the RTSP ANNOUNCE.
@@ -2118,6 +2132,8 @@ fn build_create_body(app_id: &str, params: &Value, settings: &Value, device_id: 
         "prefilterSharpness":0,
         "prefilterNoiseReduction":0,
         "hudStreamingMode":0,
+        "sdrColorSpace":2,
+        "hdrColorSpace":if hdr { 4 } else { 0 },
         "dlssOverrides":crate::dlss::session_request(settings)
     });
     features["mouseMovementFlags"] = json!(0);
@@ -2135,7 +2151,7 @@ fn build_create_body(app_id: &str, params: &Value, settings: &Value, device_id: 
         "clientVersion":"30.0",
         "sdkVersion":"2.0",
         "streamerVersion":"14",
-        "clientPlatformName":platform_name(settings),
+        "clientPlatformName":session_platform_name(settings, hdr),
         "clientRequestMonitorSettings":[{
             "monitorId":0,"positionX":0,"positionY":0,
             "widthInPixels":width,"heightInPixels":height,"framesPerSecond":fps,
@@ -2148,7 +2164,15 @@ fn build_create_body(app_id: &str, params: &Value, settings: &Value, device_id: 
         "audioMode":2,
         "metaData":metadata,
         "sdrHdrMode":if hdr { 1 } else { 0 },
-        "clientDisplayHdrCapabilities":null,
+        "clientDisplayHdrCapabilities":if hdr {
+            json!({
+                "version":1,
+                "hdrEdrSupportedFlagsInUint32":1,
+                "staticMetadataDescriptorId":0
+            })
+        } else {
+            Value::Null
+        },
         "surroundAudioInfo":0,
         "remoteControllersBitmap":0,
         "clientTimezoneOffset":client_timezone_offset_ms(*chrono::Local::now().offset()),
@@ -2559,13 +2583,74 @@ fn accepted_hdr_mode(session: &Value) -> Option<i64> {
         .map(|mode| i64::from(mode == 1))
 }
 
+fn hdr_negotiation_evidence(request: &Value, response: &Value, headers: &HeaderMap) -> Value {
+    let request_data = &request["sessionRequestData"];
+    let monitor_request = &request_data["clientRequestMonitorSettings"][0];
+    let request_features = &request_data["requestedStreamingFeatures"];
+    let session = &response["session"];
+    let echoed_request = &session["sessionRequestData"];
+    let echoed_monitor = &echoed_request["clientRequestMonitorSettings"][0];
+    let echoed_monitor_settings = &session["monitorSettings"][0];
+    let echoed_features = &echoed_request["requestedStreamingFeatures"];
+    let finalized_features = &session["finalizedStreamingFeatures"];
+    let negotiated = &session["negotiatedStreamProfile"];
+    let platform = match request_data["clientPlatformName"].as_str() {
+        Some(name) if name.eq_ignore_ascii_case("windows") => "windows",
+        Some("Linux") => "Linux",
+        Some("SteamOS") => "SteamOS",
+        _ => "other",
+    };
+    let echoed_platform = match echoed_request["clientPlatformName"].as_str() {
+        Some(name) if name.eq_ignore_ascii_case("windows") => "windows",
+        Some("Linux") => "Linux",
+        Some("SteamOS") => "SteamOS",
+        _ => "other",
+    };
+    let device_os = headers
+        .get("nv-device-os")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| matches!(*value, "WINDOWS" | "LINUX" | "MACOS"))
+        .unwrap_or("other");
+    json!({
+        "requestStatus": value_i64(&response["requestStatus"]["statusCode"]),
+        "request": {
+            "platform": platform,
+            "deviceOs": device_os,
+            "sdrHdrMode": value_i64(&request_data["sdrHdrMode"]),
+            "monitorSdrHdrMode": value_i64(&monitor_request["sdrHdrMode"]),
+            "displayDataPresent": monitor_request["displayData"].is_object(),
+            "displayCapsPresent": request_data["clientDisplayHdrCapabilities"].is_object(),
+            "displayCapsVersion": value_i64(&request_data["clientDisplayHdrCapabilities"]["version"]),
+            "displayCapsFlags": value_i64(&request_data["clientDisplayHdrCapabilities"]["hdrEdrSupportedFlagsInUint32"]),
+            "hdrColorSpace": value_i64(&request_features["hdrColorSpace"]),
+            "trueHdr": request_features["trueHdr"].as_bool(),
+            "bitDepth": value_i64(&request_features["bitDepth"])
+        },
+        "echo": {
+            "sessionSdrHdrMode": value_i64(&session["sdrHdrMode"]),
+            "monitorSettingsSdrHdrMode": value_i64(&echoed_monitor_settings["sdrHdrMode"]),
+            "requestSdrHdrMode": value_i64(&echoed_request["sdrHdrMode"]),
+            "requestMonitorSdrHdrMode": value_i64(&echoed_monitor["sdrHdrMode"]),
+            "platform": echoed_platform,
+            "hdrColorSpace": value_i64(&echoed_features["hdrColorSpace"]),
+            "finalizedHdrColorSpace": value_i64(&finalized_features["hdrColorSpace"]),
+            "finalizedBitDepth": value_i64(&finalized_features["bitDepth"]),
+            "negotiatedEnableHdr": negotiated["enableHdr"].as_bool()
+        },
+        "acceptedHdrMode": accepted_hdr_mode(session)
+    })
+}
+
 fn hdr_mode_value(session: &Value) -> Option<&Value> {
-    session
-        .get("sdrHdrMode")
-        .or_else(|| {
-            session["sessionRequestData"]["clientRequestMonitorSettings"][0].get("sdrHdrMode")
-        })
-        .or_else(|| session["sessionRequestData"].get("sdrHdrMode"))
+    [
+        session.get("sdrHdrMode"),
+        session["monitorSettings"][0].get("sdrHdrMode"),
+        session["sessionRequestData"].get("sdrHdrMode"),
+        session["sessionRequestData"]["clientRequestMonitorSettings"][0].get("sdrHdrMode"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|value| value_i64(value).is_some())
 }
 
 fn preserve_session_profile(info: &mut Value, previous: &Value) {
@@ -2687,7 +2772,7 @@ fn negotiated_profile(monitor: &Value, features: &Value) -> Value {
 
 fn cloudmatch_headers(token: &str, device_id: &str) -> Result<HeaderMap, ServiceError> {
     let mut headers = HeaderMap::new();
-    let user_agent = bifrost_user_agent();
+    let user_agent = bifrost_user_agent(device_os());
     insert_header(&mut headers, USER_AGENT, &user_agent)?;
     insert_header(&mut headers, AUTHORIZATION, &format!("GFNJWT {token}"))?;
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
@@ -2710,9 +2795,39 @@ fn cloudmatch_headers(token: &str, device_id: &str) -> Result<HeaderMap, Service
     Ok(headers)
 }
 
-fn apply_session_client_identity(auth: &AuthSession, body: &mut Value, headers: &mut HeaderMap) {
-    if !auth.provider.code.trim().eq_ignore_ascii_case("NVIDIA") || !reported_webrtc_session(body) {
-        return;
+fn windows_hdr_profile(settings: &Value) -> bool {
+    cfg!(target_os = "linux")
+        && !setting_bool(settings, "identifyAsSteamDeck", false)
+        && std::env::var_os("OPENNOW_IDENTIFY_AS_WINDOWS").is_some_and(|value| value == "1")
+}
+
+fn apply_session_client_identity(
+    auth: &AuthSession,
+    body: &mut Value,
+    headers: &mut HeaderMap,
+    windows_hdr: bool,
+) -> Result<(), ServiceError> {
+    if !auth.provider.code.trim().eq_ignore_ascii_case("NVIDIA") {
+        return Ok(());
+    }
+    if !reported_webrtc_session(body) {
+        // Linux HDR requests can come back as SDR. Keep the native profile
+        // consistent across CREATE and RESUME, including an accepted downgrade.
+        let request = &body["sessionRequestData"];
+        if windows_hdr
+            && reported_native_session(body)
+            && request["sdrHdrMode"] == 1
+            && request["clientPlatformName"].as_str().is_some_and(|name| {
+                name.eq_ignore_ascii_case("linux") || name.eq_ignore_ascii_case("windows")
+            })
+        {
+            let agent = bifrost_user_agent("WINDOWS");
+            insert_header(headers, USER_AGENT, &agent)?;
+            insert_header(headers, "x-nv-client-identity", &agent)?;
+            headers.insert("nv-device-os", HeaderValue::from_static("WINDOWS"));
+            body["sessionRequestData"]["clientPlatformName"] = json!("Windows");
+        }
+        return Ok(());
     }
 
     // A native client identity can provision an RTSPS-only seat even when the
@@ -2730,6 +2845,7 @@ fn apply_session_client_identity(auth: &AuthSession, body: &mut Value, headers: 
     headers.insert("nv-client-type", HeaderValue::from_static("BROWSER"));
     headers.insert("nv-device-os", HeaderValue::from_static("WINDOWS"));
     headers.insert("nv-device-make", HeaderValue::from_static("UNKNOWN"));
+    Ok(())
 }
 
 fn insert_header(
@@ -3699,6 +3815,15 @@ fn platform_name(settings: &Value) -> &'static str {
     }
 }
 
+fn session_platform_name(settings: &Value, hdr: bool) -> &'static str {
+    // The Windows desktop identity for Linux HDR is opt-in (OPENNOW_IDENTIFY_AS_WINDOWS=1).
+    if hdr && windows_hdr_profile(settings) {
+        "windows"
+    } else {
+        platform_name(settings)
+    }
+}
+
 fn device_os() -> &'static str {
     if cfg!(target_os = "windows") {
         "WINDOWS"
@@ -3725,13 +3850,11 @@ fn device_model() -> &'static str {
     "UNKNOWN"
 }
 
-fn bifrost_user_agent() -> String {
-    let platform = if cfg!(target_os = "windows") {
-        "Windows NT 10.0"
-    } else if cfg!(target_os = "macos") {
-        "MacOSX"
-    } else {
-        "Linux"
+fn bifrost_user_agent(os: &str) -> String {
+    let platform = match os {
+        "WINDOWS" => "Windows NT 10.0",
+        "MACOS" => "MacOSX",
+        _ => "Linux",
     };
     format!("GFN-PC/30.0 ({platform}) BifrostClientSDK/4.9 (38495286)")
 }
@@ -5282,6 +5405,52 @@ mod tests {
             "tokens":{"accessToken":"test-token", "expiresAt":0, "authClientId":"test"},
             "user":{"userId":"test-user", "displayName":"Test", "membershipTier":""}
         })).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn windows_profile_only_changes_native_hdr_requests_when_enabled() {
+        let auth = conflict_auth();
+        let settings = json!({"codec":"h265","enableHdr":true,"nativeHdrSupported":true});
+        let create = build_create_body("123", &json!({}), &settings, "device");
+        let resume = |mode, platform| {
+            build_resume_body(
+                "123",
+                &json!({
+                    "sdrHdrMode":mode, "sessionRequestData":{"sdrHdrMode":1, "clientPlatformName":platform}
+                }),
+                &settings,
+                "device",
+            )
+        };
+        let headers = cloudmatch_headers("token", "device").unwrap();
+        for (mut body, enabled, changed) in [
+            (create.clone(), true, true),
+            (create, false, false),
+            (resume(1, "Windows"), true, true),
+            (resume(0, "Windows"), true, false),
+            (resume(1, "SteamOS"), true, false),
+            (resume(1, "MacOSX"), true, false),
+            (
+                build_create_body("123", &json!({}), &json!({}), "device"),
+                true,
+                false,
+            ),
+        ] {
+            let mut expected = body.clone();
+            let mut expected_headers = headers.clone();
+            if changed {
+                expected["sessionRequestData"]["clientPlatformName"] = json!("Windows");
+                let agent = bifrost_user_agent("WINDOWS");
+                insert_header(&mut expected_headers, USER_AGENT, &agent).unwrap();
+                insert_header(&mut expected_headers, "x-nv-client-identity", &agent).unwrap();
+                expected_headers.insert("nv-device-os", HeaderValue::from_static("WINDOWS"));
+            }
+            let mut actual = headers.clone();
+            apply_session_client_identity(&auth, &mut body, &mut actual, enabled).unwrap();
+            assert_eq!(body, expected);
+            assert_eq!(actual, expected_headers);
+        }
     }
 
     #[test]
@@ -6998,10 +7167,27 @@ mod tests {
         assert!(sdr["clientRequestMonitorSettings"][0]["displayData"].is_null());
         assert_eq!(sdr["requestedStreamingFeatures"]["trueHdr"], false);
         assert_eq!(sdr["requestedStreamingFeatures"]["bitDepth"], 0);
+        #[cfg(target_os = "linux")]
+        assert_eq!(sdr["clientPlatformName"], "Linux");
 
         let (hdr, resolved) = request(&hdr_on, &json!({"features":["hdr"]}));
         assert!(resolved["hdrDowngrade"].is_null());
         assert_eq!(hdr["sdrHdrMode"], 1);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            hdr["clientPlatformName"],
+            if windows_hdr_profile(&hdr_on) { "windows" } else { "Linux" }
+        );
+        assert_eq!(
+            hdr["clientDisplayHdrCapabilities"],
+            json!({
+                "version":1,
+                "hdrEdrSupportedFlagsInUint32":1,
+                "staticMetadataDescriptorId":0
+            })
+        );
+        assert_eq!(hdr["requestedStreamingFeatures"]["sdrColorSpace"], 2);
+        assert_eq!(hdr["requestedStreamingFeatures"]["hdrColorSpace"], 4);
         assert!(hdr["clientRequestMonitorSettings"][0]["displayData"].is_object());
 
         for unknown in [json!({"features":null}), json!({"id":"123"}), Value::Null] {
@@ -7101,9 +7287,19 @@ mod tests {
         let request = &body["sessionRequestData"];
         assert_eq!(request["sdrHdrMode"], 1);
         assert_eq!(request["clientRequestMonitorSettings"][0]["sdrHdrMode"], 1);
+        assert_eq!(
+            request["clientDisplayHdrCapabilities"],
+            json!({
+                "version":1,
+                "hdrEdrSupportedFlagsInUint32":1,
+                "staticMetadataDescriptorId":0
+            })
+        );
         assert_eq!(request["requestedStreamingFeatures"]["trueHdr"], false);
         assert_eq!(request["requestedStreamingFeatures"]["bitDepth"], 1);
         assert_eq!(request["requestedStreamingFeatures"]["chromaFormat"], 0);
+        assert_eq!(request["requestedStreamingFeatures"]["sdrColorSpace"], 2);
+        assert_eq!(request["requestedStreamingFeatures"]["hdrColorSpace"], 4);
         let display_data = &request["clientRequestMonitorSettings"][0]["displayData"];
         assert_eq!(display_data["desiredContentMaxLuminance"], 1000);
         assert_eq!(display_data["desiredContentMaxFrameAverageLuminance"], 400);
@@ -7120,6 +7316,15 @@ mod tests {
             let display_data =
                 &body["sessionRequestData"]["clientRequestMonitorSettings"][0]["displayData"];
             assert!(display_data.is_null());
+            assert!(body["sessionRequestData"]["clientDisplayHdrCapabilities"].is_null());
+            assert_eq!(
+                body["sessionRequestData"]["requestedStreamingFeatures"]["sdrColorSpace"],
+                2
+            );
+            assert_eq!(
+                body["sessionRequestData"]["requestedStreamingFeatures"]["hdrColorSpace"],
+                0
+            );
             assert_eq!(
                 body["sessionRequestData"]["requestedStreamingFeatures"]["trueHdr"],
                 false
@@ -7478,6 +7683,66 @@ mod tests {
         );
         assert_eq!(accepted_hdr_mode(&json!({})), None);
         assert_eq!(accepted_hdr_mode(&json!({"sdrHdrMode":2})), Some(0));
+
+        let response_conflicts_with_requested_monitor = json!({
+            "sessionRequestData":{
+                "sdrHdrMode":0,
+                "clientRequestMonitorSettings":[{"sdrHdrMode":1}]
+            }
+        });
+        assert_eq!(
+            accepted_hdr_mode(&response_conflicts_with_requested_monitor),
+            Some(0)
+        );
+        assert_eq!(
+            accepted_hdr_mode(&json!({"monitorSettings":[{"sdrHdrMode":1}],
+                "sessionRequestData":{"sdrHdrMode":0}})),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn hdr_negotiation_evidence_reports_only_safe_request_and_echo_fields() {
+        let request = json!({"sessionRequestData":{
+            "accessToken":"request-secret",
+            "clientPlatformName":"windows",
+            "sdrHdrMode":1,
+            "clientDisplayHdrCapabilities":{"version":1,"hdrEdrSupportedFlagsInUint32":1},
+            "clientRequestMonitorSettings":[{"sdrHdrMode":1,"displayData":{"desiredContentMaxLuminance":1000}}],
+            "requestedStreamingFeatures":{"hdrColorSpace":4,"trueHdr":false,"bitDepth":1}
+        }});
+        let response = json!({
+            "requestStatus":{"statusCode":1,"description":"private response"},
+            "session":{
+                "sessionId":"response-secret",
+                "sdrHdrMode":0,
+                "sessionRequestData":{
+                    "clientPlatformName":"windows",
+                    "sdrHdrMode":0,
+                    "clientRequestMonitorSettings":[{"sdrHdrMode":0}],
+                    "requestedStreamingFeatures":{"hdrColorSpace":4}
+                },
+                "monitorSettings":[{"sdrHdrMode":0}],
+                "finalizedStreamingFeatures":{"hdrColorSpace":4,"bitDepth":1},
+                "negotiatedStreamProfile":{"enableHdr":false}
+            }
+        });
+
+        let mut headers = cloudmatch_headers("test", "device").unwrap();
+        headers.insert("nv-device-os", HeaderValue::from_static("WINDOWS"));
+        let evidence = hdr_negotiation_evidence(&request, &response, &headers);
+
+        assert_eq!(evidence["request"]["platform"], "windows");
+        assert_eq!(evidence["request"]["deviceOs"], "WINDOWS");
+        assert_eq!(evidence["request"]["hdrColorSpace"], 4);
+        assert_eq!(evidence["echo"]["sessionSdrHdrMode"], 0);
+        assert_eq!(evidence["echo"]["finalizedBitDepth"], 1);
+        assert_eq!(evidence["echo"]["negotiatedEnableHdr"], false);
+        assert_eq!(evidence["acceptedHdrMode"], 0);
+        let evidence = evidence.to_string();
+        assert!(!evidence.contains("request-secret"));
+        assert!(!evidence.contains("response-secret"));
+        assert!(!evidence.contains("private response"));
     }
 
     #[test]

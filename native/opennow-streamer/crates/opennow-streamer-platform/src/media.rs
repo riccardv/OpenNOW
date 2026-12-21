@@ -3756,8 +3756,18 @@ fn run_embedded_linux_monitor(
                 opennow_streamer_platform_linux::BackendEvent::FormatChanged(format) => {
                     report_linux_color_format_change(&shared, &mut reported_color, format);
                 }
+                opennow_streamer_platform_linux::BackendEvent::DecoderSelected(backend) => {
+                    opennow_streamer_protocol::log::log_line(
+                        "INFO",
+                        "video-decoder",
+                        &format!(
+                            "selected backend={} codec={}",
+                            linux_decoder_name(backend),
+                            shared.linux_codec.label()
+                        ),
+                    );
+                }
                 opennow_streamer_platform_linux::BackendEvent::StateChanged(_)
-                | opennow_streamer_platform_linux::BackendEvent::DecoderSelected(_)
                 | opennow_streamer_platform_linux::BackendEvent::AudioSelected(_) => {}
             }
         }
@@ -3878,8 +3888,18 @@ fn run_linux_monitor(shared: Arc<SharedPipeline>, host_commands: Sender<HostComm
                 opennow_streamer_platform_linux::BackendEvent::FormatChanged(format) => {
                     report_linux_color_format_change(&shared, &mut reported_color, format);
                 }
+                opennow_streamer_platform_linux::BackendEvent::DecoderSelected(backend) => {
+                    opennow_streamer_protocol::log::log_line(
+                        "INFO",
+                        "video-decoder",
+                        &format!(
+                            "selected backend={} codec={}",
+                            linux_decoder_name(backend),
+                            shared.linux_codec.label()
+                        ),
+                    );
+                }
                 opennow_streamer_platform_linux::BackendEvent::StateChanged(_)
-                | opennow_streamer_platform_linux::BackendEvent::DecoderSelected(_)
                 | opennow_streamer_platform_linux::BackendEvent::AudioSelected(_) => {}
             }
         }

@@ -69,6 +69,9 @@ pub(crate) struct FfmpegDecoder {
     last_timestamp_us: u64,
     zero_copy_active: bool,
     zero_copy_unavailable_reported: bool,
+    /// AV1 film grain is exported as side data because the Vulkan profile cannot apply it.
+    film_grain_exported: bool,
+    film_grain_skipped_reported: bool,
     #[cfg(feature = "vulkan")]
     shared_device: Option<Arc<crate::SharedVulkanDevice>>,
     #[cfg(feature = "vulkan")]
@@ -222,6 +225,8 @@ impl FfmpegDecoder {
         }
 
         let mut wanted_hw_format = None;
+        #[allow(unused_mut)]
+        let mut film_grain_exported = false;
         let vaapi_device = match vaapi_device_policy(codec, mode, format.pixel_format) {
             VaapiDevicePolicy::Require(depth) => Some(
                 super::vaapi_probe::device_for_profile(codec, depth).ok_or_else(|| {
@@ -351,6 +356,20 @@ impl FfmpegDecoder {
                 }
             }
             wanted_hw_format = Some(selected);
+            #[cfg(feature = "vulkan")]
+            if mode == FfmpegMode::Vulkan
+                && codec == VideoCodec::Av1
+                && shared_device
+                    .as_ref()
+                    .is_some_and(|shared| !shared.av1_film_grain_support(format.pixel_format))
+            {
+                // FFmpeg otherwise requests a film-grain AV1 profile, which drivers such as
+                // Intel ANV reject, and decoder initialization fails.
+                unsafe {
+                    (*context.as_mut_ptr()).export_side_data |= ffi::AV_CODEC_EXPORT_DATA_FILM_GRAIN;
+                }
+                film_grain_exported = true;
+            }
         }
 
         if mode == FfmpegMode::Cuda {
@@ -389,6 +408,8 @@ impl FfmpegDecoder {
             last_timestamp_us: 0,
             zero_copy_active: false,
             zero_copy_unavailable_reported: false,
+            film_grain_exported,
+            film_grain_skipped_reported: false,
             #[cfg(feature = "vulkan")]
             shared_device,
             #[cfg(feature = "vulkan")]
@@ -455,7 +476,10 @@ impl FfmpegDecoder {
         loop {
             let mut decoded = frame::Video::empty();
             match self.decoder.receive_frame(&mut decoded) {
-                Ok(()) => frames.push(self.convert_frame(&decoded)?),
+                Ok(()) => {
+                    self.report_skipped_film_grain(&decoded);
+                    frames.push(self.convert_frame(&decoded)?);
+                }
                 Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
                 Err(ffmpeg::Error::Eof) if draining => break,
                 Err(error) => {
@@ -464,6 +488,27 @@ impl FfmpegDecoder {
             }
         }
         Ok(frames)
+    }
+
+    fn report_skipped_film_grain(&mut self, decoded: &frame::Video) {
+        if !self.film_grain_exported || self.film_grain_skipped_reported {
+            return;
+        }
+        let side_data = unsafe {
+            ffi::av_frame_get_side_data(
+                decoded.as_ptr(),
+                ffi::AVFrameSideDataType::AV_FRAME_DATA_FILM_GRAIN_PARAMS,
+            )
+        };
+        if !side_data.is_null() {
+            self.film_grain_skipped_reported = true;
+            eprintln!(
+                "{} {} stream signals AV1 film grain; the decode profile cannot synthesize it, \
+                 so frames are presented without grain",
+                self.mode.label(),
+                self.codec.label()
+            );
+        }
     }
 
     fn decode_error(&self, operation: &str, error: ffmpeg::Error) -> Error {
@@ -1730,6 +1775,8 @@ mod tests {
             last_timestamp_us: 0,
             zero_copy_active: false,
             zero_copy_unavailable_reported: false,
+            film_grain_exported: false,
+            film_grain_skipped_reported: false,
             #[cfg(feature = "vulkan")]
             shared_device: None,
             #[cfg(feature = "vulkan")]

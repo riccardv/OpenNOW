@@ -14,7 +14,8 @@ FocusScope {
     property bool notificationsEnabled: false
     property bool connectionNotificationsEnabled: true
     focus: visible && inputBlocking
-    readonly property bool present: menuView.present || exitView.present || statsVisible || notificationsEnabled
+    readonly property bool present: menuView.present || exitView.present || statsVisible
+        || (toastView.active && toastView.displayedStack.length > 0)
 
     readonly property bool menuVisible: overlay === "desktop-stream-menu"
     readonly property bool exitVisible: overlay === "desktop-stream-exit-confirm"
@@ -87,6 +88,7 @@ FocusScope {
     }
 
     DesktopStreamToasts {
+        id: toastView
         connectionNotificationsEnabled: root.connectionNotificationsEnabled
         controllers: ControllerInput.controllers
         anchors.right: parent.right

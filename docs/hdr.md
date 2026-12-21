@@ -8,15 +8,26 @@ HDR is an opt-in streaming mode in the Qt/native client. It is separate from the
 | --- | --- | --- |
 | Windows | Media Foundation hardware HEVC/AV1 P010 with D3D11 video processing, or HEVC Y410 with ten-bit UINT shader conversion. Both retain PQ BT.2020 in RGB10A2. | Linear extended sRGB (scRGB) is preferred; HDR10 is available when the window supports it. |
 | macOS | Hardware VideoToolbox HEVC Main10 with a verified PQ decode and IOSurface-to-Metal conversion. Encoded PQ BT.2020 is retained in RGBA16F. | Metal extended-range output; current display headroom and Qt's display-referred luminance contract determine HDR presentation. |
-| Linux | An attached Vulkan Video device supporting the negotiated 10-bit profile, or FFmpeg VAAPI with a verified HEVC Main10/AV1 10-bit profile and supported P010 DMA-BUF import. | A Wayland window fully contained on an output with a complete PQ or KWin gamma 2.2 description and luminance headroom through `color-management-v1`. Wayland prefers Vulkan HDR10, falls back to scRGB and keeps the window in SDR until HDR video arrives. |
+| Linux | An attached Vulkan Video device supporting the negotiated 10-bit profile, or FFmpeg VAAPI with a verified HEVC Main10/AV1 10-bit profile and supported P010 DMA-BUF import. | A Wayland window no larger than its screen (Wayland exposes no global window position) with a complete `color-management-v1` output description (PQ, KWin gamma 2.2 or another named transfer function) and target luminance above its reference white, plus a Vulkan surface exposing the matching HDR format. Wayland prefers Vulkan HDR10 written directly as PQ, falls back to scRGB and keeps the window in SDR until HDR video arrives. |
 
 H.264, software decoding, CUDA's CPU-download presentation path, and standalone native presenter windows do not support HDR. The application does not enable HDR on an SDR-only desktop or assume that X11 supports it. Linux DMA-BUF layouts requiring disjoint multi-object image import are rejected rather than copied to the CPU.
 
-Linux output detection deliberately remains SDR on X11, multiple-screen configurations,
+Linux output detection deliberately remains SDR on X11, windows larger than their screen,
 missing color-management support, ICC-only descriptions, and incomplete or ambiguous output
-metadata. Advertised Vulkan HDR formats and compositor preferred-image hints alone are not
-evidence that the output is currently HDR. Output changes invalidate previous readiness;
-incomplete protocol replies are bounded and retried rather than reused as stale HDR support.
+metadata. The output's current transfer function (for example gamma 2.2) is not itself a
+capability signal: HDR requires valid luminance metadata with target headroom above reference
+white. Vulkan WSI owns the surface's image description: drivers that expose HDR swapchain color
+spaces on Wayland create their own `wp_color_management_surface_v1`, and a second one from
+OpenNOW is a fatal protocol error. In that mode OpenNOW prefers an HDR10 (PQ BT.2020)
+swapchain, because WSI scRGB descriptions declare sRGB mastering primaries and an 80-nit peak
+that the compositor gamut and tone maps. Set `OPENNOW_WAYLAND_TAG_SURFACE=1` only for a WSI that does
+not tag the surface; OpenNOW then tags it as scRGB or PQ and falls back to SDR if the compositor
+rejects that description. Advertised Vulkan HDR formats
+and compositor preferred-image hints alone are not evidence that the output is currently HDR.
+Output changes invalidate previous readiness; incomplete protocol replies are bounded and
+retried rather than reused as stale HDR support.
+When HDR is enabled, session creation waits for the active output and renderer probe to finish;
+an in-progress Wayland probe is not treated as an SDR-only display.
 
 Frame generation is disabled for HDR sources because the current interpolation path is designed for SDR. Native frames retain their original cadence and HDR precision; enabling HDR does not insert SDR-generated frames into the stream.
 
@@ -56,7 +67,7 @@ accepted profile fails attachment rather than switching to a CPU fallback.
 
 ## Color and ownership contract
 
-CloudMatch receives `sdrHdrMode=1` for native HDR and `trueHdr=false`. TrueHDR requests a separate server-side AI SDR-to-HDR filter, which OpenNOW does not offer. SDR requests send `displayData:null`. HDR requests include measured output luminance when a validated snapshot is available, or requested-content defaults of 1000 nits maximum, 400 nits frame average, and zero minimum. A complete, validated runtime metadata group can additionally supply maximum full-frame luminance and display primaries and white point. Missing or invalid optional metadata is omitted rather than inferred. The luminance defaults are not physical-display measurements. Wayland color-management continues to supply only its target luminance pair: the output description does not establish a display peak from primary color volume luminance or expose a sustained full-frame value. The accepted HDR mode is carried through resume, stream preparation, and NVST's dynamic-range and bit-depth settings.
+CloudMatch receives `sdrHdrMode=1` for native HDR, advertises version-1 HDR display capabilities, and requests `sdrColorSpace=2`/`hdrColorSpace=4`; `trueHdr=false` remains separate. On Linux, setting `OPENNOW_IDENTIFY_AS_WINDOWS=1` makes native HDR session creation and resume use the Windows desktop identity consistently: `clientPlatformName=Windows`, `nv-device-os=WINDOWS` and a Windows Bifrost user agent, so games expose their HDR options. Without it, and for SDR requests, the actual Linux identity (`clientPlatformName=Linux`) is retained; SteamOS identity is unchanged. TrueHDR requests a server-side AI SDR-to-HDR filter, which is not native game HDR. SDR requests send null HDR display capabilities and `displayData:null`. HDR requests include measured output luminance when a validated snapshot is available, or requested-content defaults of 1000 nits maximum, 400 nits frame average, and zero minimum. A complete, validated runtime metadata group can additionally supply maximum full-frame luminance and display primaries and white point. Missing or invalid optional metadata is omitted rather than inferred. The luminance defaults are not physical-display measurements. Wayland color-management continues to supply only its target luminance pair: the output description does not establish a display peak from primary color volume luminance or expose a sustained full-frame value. The accepted HDR mode is carried through resume, stream preparation, and NVST's dynamic-range and bit-depth settings.
 
 Decoder metadata carries transfer function, primaries, matrix, range, and supported chroma location. Recognized decoded metadata takes precedence over negotiated defaults; unspecified fields use those defaults. Windows MF and Linux FFmpeg also retain each negotiated field when a decoded descriptor is unsupported, with bounded warnings. Incompatible color combinations and precision-losing paths still fail explicitly. Pixel depth alone never selects an HDR transfer function.
 
@@ -66,7 +77,7 @@ Ten-bit SDR is preserved independently: Windows, Linux, and macOS publish RGB10A
 
 The existing `StreamVideoItem`, stream transport, and input owner remain active under menus, statistics, and exit confirmation. Losing HDR output uses explicit SDR tone mapping instead of reinterpreting PQ values as SDR. No CPU video readback is introduced for HDR presentation.
 
-SDR chrome is converted to the output's linear white level before blending. scRGB uses direct scene composition. HDR10-only outputs require one bounded, window-sized RGBA16F GPU composition target and a final PQ-encoding pass, so translucent chrome blends in linear light rather than averaging PQ code values. This adds GPU bandwidth only on the HDR10 output path; it does not create another window or decoder.
+SDR chrome is converted to the output's linear white level before blending. On Wayland scene-referred HDR output, OpenNOW uses the scRGB/PQ reference white of 203 nits rather than the current SDR output description's reference luminance; the latter is not the reference white of the HDR surface. Display-referred output continues to use its reported white level. scRGB uses direct scene composition. HDR10-only outputs require one bounded, window-sized RGBA16F GPU composition target and a final PQ-encoding pass, so translucent chrome blends in linear light rather than averaging PQ code values. This adds GPU bandwidth only on the HDR10 output path; it does not create another window or decoder.
 
 ## Hardware acceptance
 

@@ -1,5 +1,4 @@
 #include "streaming/rendering/HdrOutput.h"
-#include "streaming/rendering/HdrOutputPass.h"
 #include "streaming/rendering/HdrSwapChainRecovery.h"
 #include "streaming/rendering/WaylandHdrOutput.h"
 #if defined(Q_OS_MACOS)
@@ -7,7 +6,6 @@
 #endif
 
 #include <QQuickWindow>
-#include <QQuickRenderTarget>
 #include <QScreen>
 #include <private/qquickwindow_p.h>
 #include <rhi/qrhi.h>
@@ -23,13 +21,20 @@ HdrOutput::HdrOutput(QObject *parent) : QObject(parent)
 {
     m_waylandOutput = std::make_unique<WaylandHdrOutput>();
     connect(m_waylandOutput.get(), &WaylandHdrOutput::changed, this, [this] {
-        const bool outputSupported = m_waylandOutput->state().supported;
-#if defined(Q_OS_LINUX)
+        const auto outputState = m_waylandOutput->state();
+        const bool outputSupported = outputState.ready && outputState.supported;
+#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
         if (outputSupported && !m_probeTimer.isActive()) m_probeTimer.start();
         else if (!outputSupported) m_probeTimer.stop();
 #endif
-        if (!outputSupported && m_supported) {
+        if ((!outputState.ready && m_ready) || (!outputSupported && m_supported)) {
+            qInfo("HDR output capability withdrawn: wayland-ready=%d output-supported=%d "
+                  "scrgb=%d hdr10=%d",
+                  outputState.ready, outputState.supported,
+                  outputState.supportsScRgb, outputState.supportsHdr10);
+            m_ready = outputState.ready;
             m_supported = false;
+            s_supported.store(false);
             emit changed();
         }
         m_probeRequested.store(true);
@@ -49,27 +54,20 @@ void HdrOutput::attach(QQuickWindow *window)
     if (!window || m_window) return;
     const auto api = window->rendererInterface()->graphicsApi();
     if (api != QSGRendererInterface::Direct3D11 && api != QSGRendererInterface::Vulkan
-            && api != QSGRendererInterface::Metal) return;
+            && api != QSGRendererInterface::Metal) {
+        m_ready = true;
+        emit changed();
+        return;
+    }
     m_window = window;
     m_waylandOutput->attach(window);
     connect(window, &QQuickWindow::beforeFrameBegin, this,
             &HdrOutput::updateOutput, Qt::DirectConnection);
     connect(window, &QQuickWindow::sceneGraphInvalidated, this, [this] {
+        qInfo("HDR output: Qt scene graph invalidated");
         m_probeRequested.store(true);
         m_chromeSynchronized = false;
-        m_window->setRenderTarget({});
-        QQuickWindowPrivate::get(m_window)->redirect.commandBuffer = nullptr;
-        m_outputPass.reset();
-        publish({});
-    }, Qt::DirectConnection);
-    connect(window, &QQuickWindow::beforeSynchronizing, this, [this] {
-        if (m_outputPass) {
-            auto *d = QQuickWindowPrivate::get(m_window);
-            d->redirect.commandBuffer = d->swapchain->currentFrameCommandBuffer();
-        }
-    }, Qt::DirectConnection);
-    connect(window, &QQuickWindow::afterRendering, this, [this] {
-        if (m_outputPass) m_outputPass->record(QQuickWindowPrivate::get(m_window)->swapchain);
+        publish({}, false);
     }, Qt::DirectConnection);
     connect(window, &QQuickWindow::afterSynchronizing, this, [this] {
         if (!m_chromeSynchronized && m_chromeGuiReady.load()) {
@@ -90,7 +88,7 @@ void HdrOutput::attach(QQuickWindow *window)
     connect(window, &QWindow::widthChanged, this, &HdrOutput::invalidateDisplay);
     connect(window, &QWindow::heightChanged, this, &HdrOutput::invalidateDisplay);
 #endif
-#if !defined(Q_OS_LINUX)
+#if !defined(Q_OS_LINUX) && !defined(Q_OS_FREEBSD)
     m_probeTimer.start();
 #endif
 }
@@ -111,22 +109,27 @@ HdrOutput::State HdrOutput::renderState()
 
 QString HdrOutput::status() const
 {
+    if (!m_ready) return tr("Checking HDR output…");
     return m_supported ? tr("HDR output ready. Applies to the next stream.")
                        : tr("HDR unavailable on this display. Enable HDR in your operating system and use a supported GPU and compositor.");
 }
 
-void HdrOutput::publish(State state)
+void HdrOutput::publish(State state, bool ready)
 {
-    s_mode.store(state.mode);
+    const int previousMode = s_mode.exchange(state.mode);
+    const bool previousSupported = s_supported.exchange(state.supported);
     s_whiteNits.store(state.whiteNits);
-    s_supported.store(state.supported);
-    QMetaObject::invokeMethod(this, [this, state]() mutable {
+    if (previousMode != state.mode || previousSupported != state.supported)
+        qInfo("HDR render state changed: mode=%d output-mode=%d supported=%d ready=%d",
+              state.mode, state.outputMode, state.supported, ready);
+    QMetaObject::invokeMethod(this, [this, state, ready]() mutable {
         const auto wayland = m_waylandOutput->state();
 #if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
-        state.supported = state.supported && wayland.supported;
+        ready = ready && wayland.ready;
+        state.supported = ready && state.supported && wayland.supported;
 #endif
         DisplayData next;
-        if (wayland.supported && wayland.targetLuminanceProvided) {
+        if (ready && wayland.supported && wayland.targetLuminanceProvided) {
             next.available = true;
             next.minimumNits = double(wayland.targetMinimumNits);
             next.maximumNits = double(wayland.targetMaximumNits);
@@ -143,7 +146,9 @@ void HdrOutput::publish(State state)
 #endif
         const bool displayChanged = next != m_display;
         m_display = next;
-        if (m_supported == state.supported && m_mode == state.outputMode && !displayChanged) return;
+        if (m_ready == ready && m_supported == state.supported
+            && m_mode == state.outputMode && !displayChanged) return;
+        m_ready = ready;
         m_supported = state.supported;
         m_mode = state.outputMode;
         emit changed();
@@ -179,22 +184,20 @@ void HdrOutput::updateOutput()
     auto *sc = d->swapchain;
     if (!sc || !d->rhi) {
         m_probeRequested.store(true);
-        publish({});
+        publish({}, false);
         return;
     }
-    if (m_outputPass) {
-        d->redirect.commandBuffer = sc->currentFrameCommandBuffer();
-        auto target = m_window->renderTarget();
-        if (target.devicePixelRatio() != m_window->devicePixelRatio()) {
-            target.setDevicePixelRatio(m_window->devicePixelRatio());
-            m_window->setRenderTarget(target);
-        }
-    }
-    if (!probe && d->hasActiveSwapchain && d->hasRenderableSwapchain
-            && (sc->format() != QRhiSwapChain::HDR10
-                || (m_outputPass && m_outputPass->matches(d->rhi, sc)))) return;
+    const auto waylandOutput = m_waylandOutput->state();
 #if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
-    const bool platformReady = m_waylandOutput->state().supported;
+    if (!waylandOutput.ready) {
+        m_probeRequested.store(true);
+        publish({}, false);
+        return;
+    }
+#endif
+    if (!probe && d->hasActiveSwapchain && d->hasRenderableSwapchain) return;
+#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
+    const bool platformReady = waylandOutput.supported;
     constexpr bool wayland = true;
 #else
     const bool platformReady = true;
@@ -202,23 +205,52 @@ void HdrOutput::updateOutput()
 #endif
     const bool outputReady = platformReady && (d->rhi->backend() == QRhi::D3D11
         || d->rhi->backend() == QRhi::Vulkan || d->rhi->backend() == QRhi::Metal);
-    // KWin can clamp scRGB highlights to SDR white. Prefer absolute PQ on Wayland.
-    const bool linear = outputReady && sc->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
-    const bool hdr10 = outputReady && (wayland || !linear) && sc->isFormatSupported(QRhiSwapChain::HDR10);
+#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
+    const bool surfaceScRgbSupported = waylandOutput.supportsScRgb;
+    const bool surfaceHdr10Supported = waylandOutput.supportsHdr10;
+#else
+    const bool surfaceScRgbSupported = true;
+    const bool surfaceHdr10Supported = true;
+#endif
+    // KWin can clamp scRGB highlights to SDR white, and a Vulkan WSI-tagged scRGB surface
+    // declares sRGB mastering primaries and an 80-nit peak. Prefer absolute PQ on Wayland.
+    const bool linear = outputReady && surfaceScRgbSupported
+        && sc->isFormatSupported(QRhiSwapChain::HDRExtendedSrgbLinear);
+    const bool hdr10 = outputReady && surfaceHdr10Supported && (wayland || !linear)
+        && sc->isFormatSupported(QRhiSwapChain::HDR10);
     const auto capable = preferredHdrSwapChainFormat(outputReady, linear, hdr10, wayland);
-    const bool hdrAvailable = capable != QRhiSwapChain::SDR;
+    bool hdrAvailable = capable != QRhiSwapChain::SDR;
     // Keep the library in SDR while allowing the client to request HDR video.
-    const auto desired = desiredHdrSwapChainFormat(capable, wayland, hdrContent);
+    auto desired = desiredHdrSwapChainFormat(capable, wayland, hdrContent);
     if (desired != QRhiSwapChain::SDR && !m_chromeSynchronized) {
         requestChrome(true);
         m_probeRequested.store(true);
         return;
     }
+#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
+    const auto surfaceColorSpace = desired == QRhiSwapChain::HDR10
+        ? WaylandHdrOutput::SurfaceColorSpace::Hdr10
+        : desired == QRhiSwapChain::SDR ? WaylandHdrOutput::SurfaceColorSpace::Sdr
+                                       : WaylandHdrOutput::SurfaceColorSpace::ScRgb;
+    m_waylandOutput->requestSurfaceColorSpace(surfaceColorSpace);
+    if (!m_waylandOutput->surfaceColorSpaceReady(surfaceColorSpace)) {
+        if (m_waylandOutput->surfaceColorSpaceFailed(surfaceColorSpace)) {
+            qWarning("Wayland HDR surface color-space setup failed; falling back to SDR.");
+            m_waylandOutput->requestSurfaceColorSpace(WaylandHdrOutput::SurfaceColorSpace::Sdr);
+            if (!m_waylandOutput->surfaceColorSpaceReady(WaylandHdrOutput::SurfaceColorSpace::Sdr)) {
+                m_probeRequested.store(true);
+                return;
+            }
+            desired = QRhiSwapChain::SDR;
+            hdrAvailable = false;
+        } else {
+            m_probeRequested.store(true);
+            return;
+        }
+    }
+#endif
     const auto changeFormat = [&](QRhiSwapChain::Format format) {
         d->rhi->finish();
-        m_window->setRenderTarget({});
-        d->redirect.commandBuffer = nullptr;
-        m_outputPass.reset();
         auto *previousPass = d->rpDescForSwapchain;
         QRhiRenderPassDescriptor *nextPass = nullptr;
         const auto result = createHdrSwapChainWithSdrFallback(format, [&](auto attempt) {
@@ -253,8 +285,14 @@ void HdrOutput::updateOutput()
         d->hasRenderableSwapchain = result.created;
         d->swapchainJustBecameRenderable = !result.created;
     };
-    if (desired != sc->format() || !d->hasActiveSwapchain || !d->hasRenderableSwapchain)
+    if (desired != sc->format() || !d->hasActiveSwapchain || !d->hasRenderableSwapchain) {
+        qInfo("HDR swapchain format transition: current=%d desired=%d backend=%d "
+              "output-ready=%d wayland-supported=%d scrgb=%d hdr10=%d active=%d renderable=%d",
+              int(sc->format()), int(desired), int(d->rhi->backend()), outputReady,
+              waylandOutput.supported, surfaceScRgbSupported, surfaceHdr10Supported,
+              d->hasActiveSwapchain, d->hasRenderableSwapchain);
         changeFormat(desired);
+    }
 #if defined(Q_OS_MACOS)
     else if (d->rhi->backend() == QRhi::Metal && desired == QRhiSwapChain::SDR
             && !resetMetalSdrOutput(m_window, sc->proxyData())) {
@@ -263,40 +301,17 @@ void HdrOutput::updateOutput()
         return;
     }
 #endif
-    if (sc->format() == QRhiSwapChain::HDR10 && d->hasActiveSwapchain && d->hasRenderableSwapchain) {
-        if (!m_outputPass || !m_outputPass->matches(d->rhi, sc)) {
-            d->rhi->finish();
-            m_window->setRenderTarget({});
-            m_outputPass.reset();
-            auto pass = std::make_unique<HdrOutputPass>();
-            if (pass->initialize(d->rhi, sc)) {
-                auto target = QQuickRenderTarget::fromRhiRenderTarget(pass->target());
-                target.setDevicePixelRatio(m_window->devicePixelRatio());
-                m_window->setRenderTarget(target);
-                d->redirect.commandBuffer = sc->currentFrameCommandBuffer();
-                m_outputPass = std::move(pass);
-            } else {
-                d->redirect.commandBuffer = nullptr;
-                changeFormat(QRhiSwapChain::SDR);
-                qWarning("HDR10 linear composition resources unavailable; using SDR output.");
-            }
-        }
-    } else if (m_outputPass) {
-        d->rhi->finish();
-        m_window->setRenderTarget({});
-        d->redirect.commandBuffer = nullptr;
-        m_outputPass.reset();
-    }
     State state;
     const auto info = sc->hdrInfo();
     state.outputMode = sc->format() == QRhiSwapChain::HDRExtendedSrgbLinear
         ? (info.luminanceBehavior == QRhiSwapChainHdrInfo::DisplayReferred
             ? LinearDisplayReferred : LinearScRgb)
         : sc->format() == QRhiSwapChain::HDR10 ? Hdr10 : Sdr;
-    state.mode = state.outputMode == Hdr10 ? LinearScRgb : state.outputMode;
+    // HDR10 is written directly as PQ BT.2020 by the video and chrome shaders; no linear
+    // intermediate target or extra full-screen encode pass is needed.
+    state.mode = state.outputMode;
     state.supported = hdrAvailable && sc->format() == desired
-        && (desired == QRhiSwapChain::SDR
-            || (state.mode != Sdr && (state.outputMode != 2 || bool(m_outputPass))))
+        && (desired == QRhiSwapChain::SDR || state.mode != Sdr)
         && d->hasActiveSwapchain && d->hasRenderableSwapchain;
     if (desired != QRhiSwapChain::SDR
             && info.limitsType == QRhiSwapChainHdrInfo::ColorComponentValue)
@@ -313,6 +328,11 @@ void HdrOutput::updateOutput()
             && std::isfinite(info.sdrWhiteLevel) && info.sdrWhiteLevel >= 80.0f
             && info.sdrWhiteLevel <= 500.0f)
         state.whiteNits = info.sdrWhiteLevel;
-    // KWin maps the surface reference white to the configured output brightness.
+#if defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
+    // KWin maps the surface reference white to the configured output brightness, so content
+    // is encoded against the BT.2408 reference white the PQ surface description declares.
+    if (waylandOutput.supported && state.outputMode != LinearDisplayReferred)
+        state.whiteNits = 203.0f;
+#endif
     publish(state);
 }

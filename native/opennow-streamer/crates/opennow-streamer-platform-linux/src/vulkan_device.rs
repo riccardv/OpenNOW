@@ -29,6 +29,8 @@ pub struct SharedVulkanDevice {
 struct ProfileLimits {
     minimum: [u32; 2],
     maximum: [u32; 2],
+    /// AV1 only: the driver applies film grain synthesis for this profile.
+    film_grain: bool,
 }
 
 unsafe impl Send for SharedVulkanDevice {}
@@ -66,6 +68,15 @@ impl SharedVulkanDevice {
         !self.failed.load(Ordering::Acquire)
             && format_profile_index(codec, pixel_format)
                 .is_some_and(|index| self.profiles[index].is_some())
+    }
+
+    /// Whether the AV1 profile for `pixel_format` was created with hardware film grain
+    /// synthesis. When false, FFmpeg must export grain parameters instead of requesting a
+    /// film-grain profile the driver rejects.
+    pub fn av1_film_grain_support(&self, pixel_format: PixelFormat) -> bool {
+        format_profile_index(VideoCodec::Av1, pixel_format)
+            .and_then(|index| self.profiles[index])
+            .is_some_and(|limits| limits.film_grain)
     }
 
     pub fn max_decode_dimensions(&self, codec: VideoCodec) -> Option<[u32; 2]> {
@@ -757,6 +768,32 @@ mod implementation {
         pixel_format: PixelFormat,
         encode_source: bool,
     ) -> Option<ProfileLimits> {
+        // Some drivers (Intel ANV) decode AV1 only without film grain synthesis.
+        query_profile_with_grain(video, physical, codec, pixel_format, encode_source, true)
+            .or_else(|| {
+                (codec == VideoCodec::Av1)
+                    .then(|| {
+                        query_profile_with_grain(
+                            video,
+                            physical,
+                            codec,
+                            pixel_format,
+                            encode_source,
+                            false,
+                        )
+                    })
+                    .flatten()
+            })
+    }
+
+    fn query_profile_with_grain(
+        video: &ash::khr::video_queue::Instance,
+        physical: vk::PhysicalDevice,
+        codec: VideoCodec,
+        pixel_format: PixelFormat,
+        encode_source: bool,
+        film_grain: bool,
+    ) -> Option<ProfileLimits> {
         let ten_bit = pixel_format.is_ten_bit();
         if codec == VideoCodec::H264 && (ten_bit || pixel_format.is_444()) {
             return None;
@@ -785,7 +822,7 @@ mod implementation {
             } else {
                 vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN
             })
-            .film_grain_support(true);
+            .film_grain_support(film_grain);
         profile = match codec {
             VideoCodec::H264 => profile
                 .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H264)
@@ -815,6 +852,7 @@ mod implementation {
         let limits = ProfileLimits {
             minimum: [caps.min_coded_extent.width, caps.min_coded_extent.height],
             maximum: [caps.max_coded_extent.width, caps.max_coded_extent.height],
+            film_grain: codec == VideoCodec::Av1 && film_grain,
         };
         let profiles = [profile];
         let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
@@ -875,10 +913,12 @@ mod implementation {
         formats: &[vk::VideoFormatPropertiesKHR<'_>],
         expected: vk::Format,
     ) -> bool {
-        !formats.is_empty()
-            && formats.iter().all(|format| {
-                format.format == expected && format.image_tiling == vk::ImageTiling::OPTIMAL
-            })
+        // A driver may list the same format once per tiling (for example OPTIMAL and
+        // DRM_FORMAT_MODIFIER); FFmpeg selects by format and allocates OPTIMAL images.
+        formats.iter().all(|format| format.format == expected)
+            && formats
+                .iter()
+                .any(|format| format.image_tiling == vk::ImageTiling::OPTIMAL)
     }
 
     fn query_formats(
@@ -969,6 +1009,10 @@ mod implementation {
                     expected
                 ));
                 assert!(!unambiguous_output(&[], expected));
+                // Intel ANV lists the same format for OPTIMAL and DRM-modifier tiling.
+                let modifier = supported.image_tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT);
+                assert!(unambiguous_output(&[supported, modifier], expected));
+                assert!(!unambiguous_output(&[modifier], expected));
             }
         }
 
@@ -1170,11 +1214,13 @@ mod tests {
         profiles[profile_index(VideoCodec::H265, true)] = Some(ProfileLimits {
             minimum: [64, 64],
             maximum: [3840, 2160],
+            film_grain: false,
         });
         profiles[format_profile_index(VideoCodec::H265, PixelFormat::Nv24).unwrap()] =
             Some(ProfileLimits {
                 minimum: [128, 128],
                 maximum: [1920, 1080],
+                film_grain: false,
             });
         let owner = SharedVulkanDevice {
             #[cfg(all(feature = "ffmpeg", feature = "vulkan"))]

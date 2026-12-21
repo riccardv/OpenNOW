@@ -136,7 +136,13 @@ public:
         quint64 decodeEpoch = 0;
         quint64 decodedOutputsTotal = 0;
     };
+    struct FrameAvailability
+    {
+        quint64 callbacks = 0;
+        quint64 signalCount = 0;
+    };
     [[nodiscard]] UpstreamProgress upstreamProgress() const;
+    [[nodiscard]] FrameAvailability frameAvailability() const;
     [[nodiscard]] bool inputAllowed() const;
     [[nodiscard]] bool serverCursorComposited() const;
     [[nodiscard]] bool defaultRelativeMouse() const;

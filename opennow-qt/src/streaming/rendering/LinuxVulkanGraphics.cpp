@@ -132,8 +132,14 @@ bool Device::initialize()
     m_info.struct_size = sizeof(m_info);
     const auto infoStatus = m_api.info(m_device, &m_info);
     if (infoStatus != OPENNOW_STREAMER_OK || !validInfo(m_info)) {
-        m_lastError = QStringLiteral("The native Vulkan device returned incompatible device information (status %1).")
-                          .arg(int(infoStatus));
+        m_lastError = QStringLiteral("The native Vulkan device returned incompatible device information "
+                                     "(status %1, version %2, size %3, instance %4, physical %5, device %6, "
+                                     "queue %7, family %8, index %9, api %10).")
+                          .arg(int(infoStatus)).arg(m_info.version).arg(m_info.struct_size)
+                          .arg(m_info.instance != 0).arg(m_info.physical_device != 0)
+                          .arg(m_info.device != 0).arg(m_info.graphics_queue != 0)
+                          .arg(m_info.graphics_queue_family_index).arg(m_info.graphics_queue_index)
+                          .arg(m_info.api_version, 0, 16);
         reset();
         return false;
     }

@@ -730,6 +730,7 @@ QtObject {
     property string sessionClaimRequestId: ""
     property bool sessionClaimIsRecovery: false
     property string streamCreateRequestId: ""
+    property bool waitingForHdrOutput: false
     property string streamPollRequestId: ""
     property string streamStopRequestId: ""
     property string streamerStartRequestId: ""
@@ -859,6 +860,16 @@ QtObject {
     property Connections screenshotCaptureEvents: Connections {
         target: AppController
         function onStreamScreenshotSaved(path) { root.acceptStreamScreenshot(path) }
+    }
+    property Connections hdrOutputConnections: Connections {
+        target: HdrOutput
+        function onChanged() {
+            if (!root.waitingForHdrOutput || !HdrOutput.ready)
+                return
+            root.waitingForHdrOutput = false
+            if (root.pendingLaunchParams)
+                Qt.callLater(function() { root.requestNewSession() })
+        }
     }
     property int recordingToggleRequestGeneration: 0
     property int shortcutActionGeneration: 0
@@ -2118,6 +2129,15 @@ QtObject {
     }
 
     function requestNewSession() {
+        if (!pendingLaunchParams || streamCreateRequestId !== "")
+            return
+        if (settings.enableHdr === true && !HdrOutput.ready) {
+            waitingForHdrOutput = true
+            streamState = "checking"
+            streamMessage = HdrOutput.status
+            return
+        }
+        waitingForHdrOutput = false
         streamState = "requesting"
         launchRequestedAtMs = Date.now()
         pendingRequestedColorQuality = String(settings.colorQuality || "8bit_420")
@@ -3457,6 +3477,7 @@ QtObject {
     }
 
     function stopStreamingSession() {
+        waitingForHdrOutput = false
         streamRecordingIntentSessionId = ""
         sessionStopIntentId = activeSession ? String(activeSession.sessionId) : ""
         if (coreSessionRestoreId !== "") streamPollFailureAttempts = 0
