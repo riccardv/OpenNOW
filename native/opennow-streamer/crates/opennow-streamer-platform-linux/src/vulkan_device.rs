@@ -405,6 +405,15 @@ mod implementation {
                 0,
             );
             ffi::av_dict_set(&mut options, c"limit_queues".as_ptr(), c"2".as_ptr(), 0);
+            // Qt adopts the device and retrieves its queue with vkGetDeviceQueue, which
+            // returns no queue for one created internally synchronized (Mesa ANV exposes
+            // VK_KHR_internally_synchronized_queues). FFmpeg keeps its own queue locks.
+            ffi::av_dict_set(
+                &mut options,
+                c"disable_internal_queue_sync".as_ptr(),
+                c"1".as_ptr(),
+                0,
+            );
         }
         options
     }
