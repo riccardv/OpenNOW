@@ -216,6 +216,14 @@ Raw session contexts, credentials, URLs, SDP and media payloads are excluded fro
 the new handshake trace. Logs rotate during use, and exports retain readable lines.
 No per-packet or per-input file logging is added to the gameplay path.
 
+## Remote display scale
+
+Session creation sends a monitor DPI that the remote Windows desktop uses as its UI scale
+(dpi / 96). On Linux it follows the compositor scale of the active screen (96 × device pixel
+ratio, so a 130% Wayland scale requests about 125 DPI); on Windows and macOS it is the panel's
+physical DPI. `OPENNOW_STREAM_DPI` (72–480, for example `96` for 100% or `144` for 150%)
+overrides it for new sessions; invalid values are ignored. A resumed session keeps its scale.
+
 ## Video color precision
 
 The color-depth setting selects the stream's encoded and decoded precision, not HDR.

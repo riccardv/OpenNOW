@@ -51,8 +51,14 @@ int AppController::screenDpi(QWindow *window) const
     // Universal: native pixels / panel mm.
     // size() is logical points; × devicePixelRatio → framebuffer pixels.
     // Fixes Mac Retina where physicalDotsPerInch() alone under-reports (~128 vs ~255).
-    // Win/Linux: same formula when EDID physicalSize is present.
+    // Windows: same formula when EDID physicalSize is present.
     const qreal dpr = std::max<qreal>(1.0, screen->devicePixelRatio());
+#if defined(Q_OS_LINUX)
+    // The remote Windows desktop scales its UI by dpi / 96. On Linux the compositor scale
+    // (Wayland fractional scale, Xft.dpi) is the user's chosen UI size, while panel DPI is
+    // far larger on dense laptop and 4K panels (e.g. 240 DPI -> 250% remote scale).
+    return std::clamp(qRound(96.0 * dpr), 96, 288);
+#endif
     const QSizeF logical = screen->size();
     const QSizeF mm = screen->physicalSize();
     if (logical.width() > 0.0 && logical.height() > 0.0

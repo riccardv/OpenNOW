@@ -2046,9 +2046,22 @@ fn monitor_display_data(hdr: bool, settings: &Value) -> Value {
     data
 }
 
-/// DPI for `clientRequestMonitorSettings` (remote Windows UI scale).
-/// Prefer the client-reported physical screen DPI; fall back to 96×DPR.
+/// Accepted range for a requested remote monitor DPI.
+const MONITOR_DPI_RANGE: std::ops::RangeInclusive<i64> = 72..=480;
+
+/// Parses an `OPENNOW_STREAM_DPI` override; out-of-range or malformed values are ignored.
+fn monitor_dpi_override(value: Option<&str>) -> Option<i64> {
+    value
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|dpi| MONITOR_DPI_RANGE.contains(dpi))
+}
+
+/// DPI for `clientRequestMonitorSettings` (remote Windows UI scale = dpi / 96).
+/// `OPENNOW_STREAM_DPI` wins; then the client-reported screen DPI; then 96×DPR.
 fn monitor_request_dpi(params: &Value, settings: &Value) -> i64 {
+    if let Some(dpi) = monitor_dpi_override(std::env::var("OPENNOW_STREAM_DPI").ok().as_deref()) {
+        return dpi;
+    }
     for key in ["screenDpi", "displayDpi"] {
         for source in [params, settings] {
             if let Some(dpi) = source
@@ -2060,7 +2073,7 @@ fn monitor_request_dpi(params: &Value, settings: &Value) -> i64 {
                         .and_then(Value::as_f64)
                         .map(|v| v.round() as i64)
                 })
-                .filter(|dpi| (72..=480).contains(dpi))
+                .filter(|dpi| MONITOR_DPI_RANGE.contains(dpi))
             {
                 return dpi;
             }
@@ -7864,6 +7877,18 @@ mod tests {
             body["sessionRequestData"]["clientRequestMonitorSettings"][0]["dpi"],
             192
         );
+    }
+
+    #[test]
+    fn stream_dpi_override_accepts_only_valid_values() {
+        assert_eq!(monitor_dpi_override(Some("120")), Some(120));
+        assert_eq!(monitor_dpi_override(Some(" 96 ")), Some(96));
+        assert_eq!(monitor_dpi_override(Some("480")), Some(480));
+        assert_eq!(monitor_dpi_override(Some("71")), None);
+        assert_eq!(monitor_dpi_override(Some("481")), None);
+        assert_eq!(monitor_dpi_override(Some("1.5")), None);
+        assert_eq!(monitor_dpi_override(Some("")), None);
+        assert_eq!(monitor_dpi_override(None), None);
     }
 
     #[test]
