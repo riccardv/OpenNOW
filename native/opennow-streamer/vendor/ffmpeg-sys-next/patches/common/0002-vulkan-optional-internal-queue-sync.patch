@@ -1,0 +1,31 @@
+vulkan: allow callers to opt out of internally synchronized queues
+
+When VK_KHR_internally_synchronized_queues is available FFmpeg creates every
+queue with VK_DEVICE_QUEUE_CREATE_INTERNALLY_SYNCHRONIZED_BIT_KHR. Such queues
+can only be retrieved through vkGetDeviceQueue2 with the same flag, so an
+application that shares the device with a framework using vkGetDeviceQueue
+(Qt's QRhi) receives VK_NULL_HANDLE. The new "disable_internal_queue_sync"
+device option leaves the extension disabled; FFmpeg then keeps using its own
+per-queue locks.
+
+--- a/libavutil/hwcontext_vulkan.c
++++ b/libavutil/hwcontext_vulkan.c
+@@ -940,6 +940,18 @@
+             !vulkan_device_has_rebar(ctx))
+             continue;
+ 
++#ifdef VK_KHR_internally_synchronized_queues
++        /* Queues created with the internally-synchronized flag can only be
++         * retrieved with vkGetDeviceQueue2 and that flag. A caller sharing the
++         * device with a framework that uses vkGetDeviceQueue (for example Qt)
++         * can opt out; FFmpeg then synchronizes its queues with its own locks. */
++        if (dev && !strcmp(tstr, VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME)) {
++            AVDictionaryEntry *iqs_opt = av_dict_get(opts, "disable_internal_queue_sync", NULL, 0);
++            if (iqs_opt && strtol(iqs_opt->value, NULL, 10))
++                continue;
++        }
++#endif
++
+         if (dev &&
+             ((debug_mode == FF_VULKAN_DEBUG_VALIDATE) ||
+              (debug_mode == FF_VULKAN_DEBUG_PRINTF) ||
