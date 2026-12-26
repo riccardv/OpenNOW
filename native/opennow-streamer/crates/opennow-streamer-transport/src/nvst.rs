@@ -7854,10 +7854,9 @@ fn run_nvst_webrtc_bundle(
     let owns_media_timeout = config.mjolnir_udp_port.is_none();
     let mjolnir = config.carries_mjolnir_video();
     let hid_device_mask = config.hid_device_mask();
-    let physical_local = socket.local_addr().ok().map_or_else(
-        || bundle_peer,
-        |local| routed_host_addr(Some(bundle_peer), local),
-    );
+    let physical_local = socket.local_addr().ok().map_or(bundle_peer, |local| {
+        routed_host_addr(Some(bundle_peer), local)
+    });
     let receive_destination = logical_ice_addr(physical_local, 1);
     let receive_source = logical_ice_addr(bundle_peer, 2);
     let max_control_report_bytes = config.max_control_report_bytes;
@@ -8997,7 +8996,7 @@ fn run_nvst_webrtc_bundle(
                 );
                 break 'bundle;
             }
-            match socket.recv_from(&mut datagram) {
+            match crate::udp_receive::recv_from(&socket, &mut datagram) {
                 Ok((length, source)) => {
                     inbound_datagrams += 1;
                     liveness.last_inbound = Some(Instant::now());
@@ -9383,7 +9382,7 @@ fn run_nvst_video_receiver(
         }
 
         let inbound_before = inbound_datagrams;
-        match socket.recv_from(&mut datagram) {
+        match crate::udp_receive::recv_from(&socket, &mut datagram) {
             Ok((length, source)) => 'datagram: {
                 inbound_datagrams += 1;
                 if inbound_datagrams == 1 {
